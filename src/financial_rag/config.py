@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     colab_ocr_enabled: bool = False
     colab_embeddings_enabled: bool = False
     colab_table_pipeline_enabled: bool = False
+    colab_chart_enabled: bool = True
+    colab_ocr_workers: int = 2
+    colab_ocr_dpi: int = 200
     extract_structured_table_facts: bool = False
     colab_allow_http_local: bool = True
 

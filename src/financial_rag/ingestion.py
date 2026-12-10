@@ -1,6 +1,8 @@
 import hashlib
 import json
 import re
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pymupdf
@@ -96,6 +98,10 @@ class DocumentLoader:
             self.layout_format,
             self.chart_extraction_enabled,
             self.colab_table_pipeline_enabled,
+            bool(self.colab_settings and getattr(self.colab_settings, "colab_ocr_enabled", False)),
+            int(getattr(self.colab_settings, "colab_ocr_dpi", 200) or 200)
+            if self.colab_settings
+            else 200,
         ]
         return hashlib.sha256(json.dumps(config).encode()).hexdigest()[:20]
 
@@ -108,117 +114,7 @@ class DocumentLoader:
             page.get_text("words", textpage=tp),
         )
 
-    def _colab_gpu_ocr(self, page, dpi: int = 200):
-        from .colab_client import ocr_page_remote
-        from .ocr_backends import pixel_box_to_pdf
-
-        if not self.colab_settings:
-            raise RuntimeError("Thiếu cấu hình Colab GPU API.")
-        rotation = page.rotation
-        try:
-            page.set_rotation(0)
-            scale = dpi / 72.0
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False)
-            payload = ocr_page_remote(self.colab_settings, pix.tobytes("png"), dpi=dpi)
-            spans = []
-            for item in payload.get("lines", []):
-                text = str(item.get("text") or "").strip()
-                raw_box = item.get("bbox")
-                if not text or not raw_box:
-                    continue
-                pdf_box = pixel_box_to_pdf(raw_box, page, scale, (pix.x, pix.y))
-                conf = item.get("confidence")
-                spans.append(OCRSpan(text=text, bbox=pdf_box, confidence=float(conf) if conf is not None else None))
-            return spans, payload.get("warnings", [])
-        finally:
-            page.set_rotation(rotation)
-
-    def _colab_page_parse(self, page, dpi: int = 200):
-        from .colab_client import parse_page_remote
-        from .ocr_backends import pixel_box_to_pdf
-
-        if not self.colab_settings:
-            raise RuntimeError("Thiếu cấu hình Colab GPU API.")
-        rotation = page.rotation
-        try:
-            page.set_rotation(0)
-            scale = dpi / 72.0
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False)
-            payload = parse_page_remote(self.colab_settings, pix.tobytes("png"), dpi=dpi)
-            spans = []
-            for item in payload.get("lines", []):
-                text = str(item.get("text") or "").strip()
-                raw_box = item.get("bbox")
-                if not text or not raw_box:
-                    continue
-                pdf_box = pixel_box_to_pdf(raw_box, page, scale, (pix.x, pix.y))
-                conf = item.get("confidence")
-                spans.append(
-                    OCRSpan(text=text, bbox=pdf_box, confidence=float(conf) if conf is not None else None)
-                )
-            table_bboxes = [
-                pixel_box_to_pdf(box, page, scale, (pix.x, pix.y))
-                for box in payload.get("tables", [])
-                if box
-            ]
-            chart_bboxes = [
-                pixel_box_to_pdf(box, page, scale, (pix.x, pix.y))
-                for box in payload.get("charts", [])
-                if box
-            ]
-            structured_tables = []
-            for tbl in payload.get("structured_tables", []):
-                raw_tbl_box = tbl.get("bbox")
-                if not raw_tbl_box:
-                    continue
-                tbl_box = pixel_box_to_pdf(raw_tbl_box, page, scale, (pix.x, pix.y))
-                mapped_cells = []
-                for cell in tbl.get("cells", []):
-                    raw_cell_box = cell.get("bbox")
-                    if not raw_cell_box:
-                        continue
-                    mapped_cells.append(
-                        {
-                            "row": int(cell["row"]),
-                            "col": int(cell["col"]),
-                            "row_span": int(cell.get("row_span", 1)),
-                            "col_span": int(cell.get("col_span", 1)),
-                            "text": str(cell.get("text") or ""),
-                            "bbox": pixel_box_to_pdf(raw_cell_box, page, scale, (pix.x, pix.y)),
-                            "confidence": cell.get("confidence"),
-                        }
-                    )
-                structured_tables.append(
-                    StructuredTable.model_validate(
-                        {
-                            "bbox": tbl_box,
-                            "cells": mapped_cells,
-                            "engine": str(tbl.get("engine") or "slanet_plus"),
-                            "region_source": str(tbl.get("region_source") or "doclayout_yolo"),
-                            "warnings": list(tbl.get("warnings", [])),
-                        }
-                    )
-                )
-            return spans, table_bboxes, chart_bboxes, structured_tables, payload.get("warnings", [])
-        finally:
-            page.set_rotation(rotation)
-
-    def _extract_page(
-        self, page, *, statement_hint: str | None = None, document_stub: Document | None = None
-    ) -> tuple[PageContent, bool]:
-        """Return content and whether it is safe to cache (no transient fallback)."""
-        text = page.get_text("text", sort=True)
-        words = page.get_text("words")
-        method, engine = "text", None
-        spans, warnings = [], []
-        cacheable = True
-        image_area = max(
-            (pymupdf.Rect(item["bbox"]).get_area() for item in page.get_image_info()),
-            default=0,
-        )
-        needs_ocr = len(text.strip()) < 30 or (
-            len(text.strip()) < 500 and image_area > page.rect.get_area() * 0.65
-        )
+    def _colab_runtime_flags(self) -> tuple[bool, bool, int]:
         use_colab_ocr = (
             self.ocr_backend == "colab_gpu"
             or (self.colab_settings and getattr(self.colab_settings, "colab_ocr_enabled", False))
@@ -226,8 +122,6 @@ class DocumentLoader:
         attempted_colab = bool(
             use_colab_ocr and self.colab_settings and getattr(self.colab_settings, "colab_gpu_url", None)
         )
-        active_backend = "colab_gpu" if attempted_colab else self.ocr_backend
-        remote_table_bboxes, remote_chart_bboxes, remote_structured_tables = [], [], []
         use_colab_page_pipeline = bool(
             attempted_colab
             and (
@@ -236,11 +130,197 @@ class DocumentLoader:
                 or self.layout_backend == "colab_gpu"
             )
         )
+        dpi = int(getattr(self.colab_settings, "colab_ocr_dpi", 200) or 200) if self.colab_settings else 200
+        return attempted_colab, use_colab_page_pipeline, dpi
+
+    @staticmethod
+    def _page_needs_ocr(page, native_text: str) -> bool:
+        image_area = max(
+            (pymupdf.Rect(item["bbox"]).get_area() for item in page.get_image_info()),
+            default=0,
+        )
+        stripped = native_text.strip()
+        return len(stripped) < 30 or (
+            len(stripped) < 500 and image_area > page.rect.get_area() * 0.65
+        )
+
+    @staticmethod
+    def _render_colab_bytes(page, dpi: int = 200) -> tuple[bytes, float, tuple[int, int]]:
+        rotation = page.rotation
+        try:
+            page.set_rotation(0)
+            scale = dpi / 72.0
+            pix = page.get_pixmap(
+                matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False
+            )
+            return pix.tobytes("jpg", jpg_quality=90), scale, (pix.x, pix.y)
+        finally:
+            page.set_rotation(rotation)
+
+    @staticmethod
+    def _fetch_colab_payload(
+        colab_settings,
+        img_bytes: bytes,
+        *,
+        dpi: int,
+        use_page_pipeline: bool,
+        page_num: int,
+    ) -> tuple[str, dict, list[str]]:
+        from .colab_client import ColabGPUError, ocr_page_remote, parse_page_remote
+
+        extra_warnings: list[str] = []
+        if use_page_pipeline:
+            try:
+                return "page_parse", parse_page_remote(colab_settings, img_bytes, dpi=dpi), extra_warnings
+            except ColabGPUError as pipe_exc:
+                extra_warnings.append(
+                    f"Trang {page_num}: Colab page/parse fallback sang /v1/ocr ({pipe_exc})."
+                )
+        return "ocr", ocr_page_remote(colab_settings, img_bytes, dpi=dpi), extra_warnings
+
+    @staticmethod
+    def _decode_colab_ocr_spans(page, payload: dict, scale: float, origin: tuple[int, int]) -> list[OCRSpan]:
+        from .ocr_backends import pixel_box_to_pdf
+
+        spans = []
+        for item in payload.get("lines", []):
+            text = str(item.get("text") or "").strip()
+            raw_box = item.get("bbox")
+            if not text or not raw_box:
+                continue
+            pdf_box = pixel_box_to_pdf(raw_box, page, scale, origin)
+            conf = item.get("confidence")
+            spans.append(
+                OCRSpan(text=text, bbox=pdf_box, confidence=float(conf) if conf is not None else None)
+            )
+        return spans
+
+    @classmethod
+    def _decode_colab_page_payload(
+        cls, page, payload: dict, scale: float, origin: tuple[int, int]
+    ) -> tuple[list[OCRSpan], list[list[float]], list[list[float]], list[StructuredTable], list[str]]:
+        from .ocr_backends import pixel_box_to_pdf
+
+        spans = cls._decode_colab_ocr_spans(page, payload, scale, origin)
+        table_bboxes = [
+            pixel_box_to_pdf(box, page, scale, origin) for box in payload.get("tables", []) if box
+        ]
+        chart_bboxes = [
+            pixel_box_to_pdf(box, page, scale, origin) for box in payload.get("charts", []) if box
+        ]
+        structured_tables = []
+        for tbl in payload.get("structured_tables", []):
+            raw_tbl_box = tbl.get("bbox")
+            if not raw_tbl_box:
+                continue
+            tbl_box = pixel_box_to_pdf(raw_tbl_box, page, scale, origin)
+            mapped_cells = []
+            for cell in tbl.get("cells", []):
+                raw_cell_box = cell.get("bbox")
+                if not raw_cell_box:
+                    continue
+                mapped_cells.append(
+                    {
+                        "row": int(cell["row"]),
+                        "col": int(cell["col"]),
+                        "row_span": int(cell.get("row_span", 1)),
+                        "col_span": int(cell.get("col_span", 1)),
+                        "text": str(cell.get("text") or ""),
+                        "bbox": pixel_box_to_pdf(raw_cell_box, page, scale, origin),
+                        "confidence": cell.get("confidence"),
+                    }
+                )
+            structured_tables.append(
+                StructuredTable.model_validate(
+                    {
+                        "bbox": tbl_box,
+                        "cells": mapped_cells,
+                        "engine": str(tbl.get("engine") or "slanet_plus"),
+                        "region_source": str(tbl.get("region_source") or "doclayout_yolo"),
+                        "warnings": list(tbl.get("warnings", [])),
+                    }
+                )
+            )
+        return spans, table_bboxes, chart_bboxes, structured_tables, payload.get("warnings", [])
+
+    def _colab_gpu_ocr(self, page, dpi: int = 200):
+        from .colab_client import ocr_page_remote
+
+        if not self.colab_settings:
+            raise RuntimeError("Thiếu cấu hình Colab GPU API.")
+        img_bytes, scale, origin = self._render_colab_bytes(page, dpi=dpi)
+        payload = ocr_page_remote(self.colab_settings, img_bytes, dpi=dpi)
+        spans = self._decode_colab_ocr_spans(page, payload, scale, origin)
+        return spans, payload.get("warnings", [])
+
+    def _colab_page_parse(self, page, dpi: int = 200):
+        from .colab_client import parse_page_remote
+
+        if not self.colab_settings:
+            raise RuntimeError("Thiếu cấu hình Colab GPU API.")
+        img_bytes, scale, origin = self._render_colab_bytes(page, dpi=dpi)
+        payload = parse_page_remote(self.colab_settings, img_bytes, dpi=dpi)
+        return self._decode_colab_page_payload(page, payload, scale, origin)
+
+    @staticmethod
+    def _safe_fetch_colab_payload(
+        colab_settings,
+        img_bytes: bytes,
+        *,
+        dpi: int,
+        use_page_pipeline: bool,
+        page_num: int,
+    ) -> tuple[str, dict | Exception, list[str]]:
+        try:
+            return DocumentLoader._fetch_colab_payload(
+                colab_settings,
+                img_bytes,
+                dpi=dpi,
+                use_page_pipeline=use_page_pipeline,
+                page_num=page_num,
+            )
+        except (ImportError, RuntimeError, ValueError, OSError) as exc:
+            return "error", exc, []
+
+    def _extract_page(
+        self,
+        page,
+        *,
+        statement_hint: str | None = None,
+        document_stub: Document | None = None,
+        prefetched_colab: tuple[str, dict | Exception, list[str], float, tuple[int, int]] | None = None,
+    ) -> tuple[PageContent, bool]:
+        """Return content and whether it is safe to cache (no transient fallback)."""
+        native_text = page.get_text("text", sort=True)
+        text = native_text
+        words = page.get_text("words")
+        method, engine = "text", None
+        spans, warnings = [], []
+        cacheable = True
+        needs_ocr = self._page_needs_ocr(page, native_text)
+        attempted_colab, use_colab_page_pipeline, colab_dpi = self._colab_runtime_flags()
+        active_backend = "colab_gpu" if attempted_colab else self.ocr_backend
+        remote_table_bboxes, remote_chart_bboxes, remote_structured_tables = [], [], []
         if needs_ocr and self.ocr_enabled:
             try:
                 if attempted_colab:
-                    cacheable = False  # Remote OCR results depend on live Colab worker state.
-                    if use_colab_page_pipeline:
+                    if prefetched_colab is not None:
+                        kind, payload_or_exc, extra_warnings, scale, origin = prefetched_colab
+                        if isinstance(payload_or_exc, Exception):
+                            raise payload_or_exc
+                        warnings.extend(extra_warnings)
+                        if kind == "page_parse":
+                            (
+                                spans,
+                                remote_table_bboxes,
+                                remote_chart_bboxes,
+                                remote_structured_tables,
+                                remote_warnings,
+                            ) = self._decode_colab_page_payload(page, payload_or_exc, scale, origin)
+                        else:
+                            spans = self._decode_colab_ocr_spans(page, payload_or_exc, scale, origin)
+                            remote_warnings = payload_or_exc.get("warnings", [])
+                    elif use_colab_page_pipeline:
                         from .colab_client import ColabGPUError
 
                         try:
@@ -250,14 +330,14 @@ class DocumentLoader:
                                 remote_chart_bboxes,
                                 remote_structured_tables,
                                 remote_warnings,
-                            ) = self._colab_page_parse(page, dpi=200)
+                            ) = self._colab_page_parse(page, dpi=colab_dpi)
                         except ColabGPUError as pipe_exc:
                             warnings.append(
                                 f"Trang {page.number + 1}: Colab page/parse fallback sang /v1/ocr ({pipe_exc})."
                             )
-                            spans, remote_warnings = self._colab_gpu_ocr(page, dpi=200)
+                            spans, remote_warnings = self._colab_gpu_ocr(page, dpi=colab_dpi)
                     else:
-                        spans, remote_warnings = self._colab_gpu_ocr(page, dpi=200)
+                        spans, remote_warnings = self._colab_gpu_ocr(page, dpi=colab_dpi)
                     if not any(s.text.strip() for s in spans):
                         raise RuntimeError("Colab GPU OCR không nhận được dòng chữ nào")
                     text = "\n".join(s.text for s in spans)
@@ -309,12 +389,14 @@ class DocumentLoader:
                 f"Trang {page.number + 1}: ít văn bản; cần bật OCR nếu đây là trang scan."
             )
         tables, table_bboxes, chart_bboxes = [], [], []
-        try:
-            for table in page.find_tables().tables:
-                tables.append(table.extract())
-                table_bboxes.append(list(table.bbox))
-        except (RuntimeError, ValueError, TypeError):
-            warnings.append(f"Trang {page.number + 1}: không trích xuất được bảng gốc.")
+        # Skip PyMuPDF native vector table finder on pure image-only scanned pages.
+        if method != "ocr" or native_text.strip():
+            try:
+                for table in page.find_tables().tables:
+                    tables.append(table.extract())
+                    table_bboxes.append(list(table.bbox))
+            except (RuntimeError, ValueError, TypeError):
+                warnings.append(f"Trang {page.number + 1}: không trích xuất được bảng gốc.")
 
         if remote_table_bboxes and not table_bboxes:
             table_bboxes = remote_table_bboxes
@@ -459,28 +541,99 @@ class DocumentLoader:
         with pymupdf.open(path) as pdf:
             if pdf.needs_pass:
                 raise ValueError("PDF có mật khẩu. Hãy cung cấp bản đã mở khóa.")
-            pages = []
+            total = len(pdf)
+            pages: list[PageContent] = []
             statement_hint = None
-            for i, page in enumerate(pdf):
-                cache_file = cache_root / f"{i + 1}.json" if cache_root else None
-                if cache_file and cache_file.exists():
-                    content = PageContent.model_validate_json(
-                        cache_file.read_text(encoding="utf-8")
-                    )
-                    pages.append(content)
-                    detected = statement_kind(content.text)
-                    statement_hint = detected or (statement_hint if content.words else None)
-                    if progress:
-                        progress(i + 1, len(pdf))
-                    continue
-                content, cacheable = self._extract_page(page, statement_hint=statement_hint)
+
+            def _record_page(content: PageContent, cache_file: Path | None, cacheable: bool) -> None:
+                nonlocal statement_hint
                 pages.append(content)
                 detected = statement_kind(content.text)
                 statement_hint = detected or (statement_hint if content.words else None)
                 if cache_file and cacheable:
                     cache_file.write_text(content.model_dump_json(), encoding="utf-8")
                 if progress:
-                    progress(i + 1, len(pdf))
+                    progress(len(pages), total)
+
+            attempted_colab, use_colab_page_pipeline, colab_dpi = self._colab_runtime_flags()
+            workers = (
+                max(1, int(getattr(self.colab_settings, "colab_ocr_workers", 2) or 1))
+                if self.colab_settings
+                else 1
+            )
+            can_pipeline = (
+                attempted_colab
+                and self.ocr_enabled
+                and workers > 1
+                and "_colab_gpu_ocr" not in self.__dict__
+                and "_colab_page_parse" not in self.__dict__
+            )
+            if not can_pipeline:
+                for i, page in enumerate(pdf):
+                    cache_file = cache_root / f"{i + 1}.json" if cache_root else None
+                    if cache_file and cache_file.exists():
+                        content = PageContent.model_validate_json(
+                            cache_file.read_text(encoding="utf-8")
+                        )
+                        _record_page(content, None, False)
+                        continue
+                    content, cacheable = self._extract_page(page, statement_hint=statement_hint)
+                    _record_page(content, cache_file, cacheable)
+                return pages
+
+            pending: deque[tuple] = deque()
+            in_flight_limit = workers + 1
+
+            def _drain_one() -> None:
+                kind, page_obj, cache_file, item, scale, origin = pending.popleft()
+                if kind == "cached":
+                    _record_page(item, None, False)
+                    return
+                if kind == "sync":
+                    content, cacheable = self._extract_page(page_obj, statement_hint=statement_hint)
+                    _record_page(content, cache_file, cacheable)
+                    return
+                fetch_kind, payload_or_exc, extra_warnings = item.result()
+                content, cacheable = self._extract_page(
+                    page_obj,
+                    statement_hint=statement_hint,
+                    prefetched_colab=(fetch_kind, payload_or_exc, extra_warnings, scale, origin),
+                )
+                _record_page(content, cache_file, cacheable)
+
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="colab-ocr") as pool:
+                try:
+                    for i, page in enumerate(pdf):
+                        cache_file = cache_root / f"{i + 1}.json" if cache_root else None
+                        if cache_file and cache_file.exists():
+                            cached = PageContent.model_validate_json(
+                                cache_file.read_text(encoding="utf-8")
+                            )
+                            pending.append(("cached", page, None, cached, 1.0, (0, 0)))
+                        else:
+                            native_text = page.get_text("text", sort=True)
+                            if not self._page_needs_ocr(page, native_text):
+                                pending.append(("sync", page, cache_file, None, 1.0, (0, 0)))
+                            else:
+                                img_bytes, scale, origin = self._render_colab_bytes(page, dpi=colab_dpi)
+                                future = pool.submit(
+                                    self._safe_fetch_colab_payload,
+                                    self.colab_settings,
+                                    img_bytes,
+                                    dpi=colab_dpi,
+                                    use_page_pipeline=use_colab_page_pipeline,
+                                    page_num=i + 1,
+                                )
+                                pending.append(("colab", page, cache_file, future, scale, origin))
+                        while sum(1 for entry in pending if entry[0] == "colab") >= in_flight_limit:
+                            _drain_one()
+                    while pending:
+                        _drain_one()
+                except Exception:
+                    for entry in pending:
+                        if entry[0] == "colab":
+                            entry[3].cancel()
+                    raise
             return pages
 
     @staticmethod

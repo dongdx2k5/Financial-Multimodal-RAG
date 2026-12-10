@@ -61,3 +61,28 @@ def test_chart_reader_with_numeric_labels_never_marks_consistent(tmp_path: Path)
     extracted = FinancialFactExtractor().extract(chart_chunks[0])
     assert len(extracted) == 2
     assert all(f.document_id == "doc_num" and f.scope == "consolidated" and f.quality == "unverified" for f in extracted)
+
+
+def test_chart_reader_skips_remote_vlm_for_small_boxes_and_signatures(monkeypatch):
+    from financial_rag.config import Settings
+
+    monkeypatch.setattr(
+        "financial_rag.colab_client.parse_chart_remote",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("VLM should not be called")),
+    )
+    cfg = Settings(_env_file=None, colab_gpu_url="https://demo.trycloudflare.com")
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((320, 60), "Digitally signed by CONG TY ABC")
+        document = Document(id="doc_sig", source="sig.pdf", pages=[])
+        results = ChartReader(colab_settings=cfg).extract_from_page(
+            page,
+            1,
+            [
+                [50.0, 50.0, 120.0, 100.0],  # small logo (< 110x75)
+                [300.0, 50.0, 520.0, 170.0],  # digital signature box
+            ],
+            document,
+        )
+    assert len(results) == 2
+    assert all(r.data_points == [] for r in results)

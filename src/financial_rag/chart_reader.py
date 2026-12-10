@@ -78,8 +78,23 @@ class ChartReader:
             data_points: list[ChartDataPoint] = []
             chart_type = "bar_or_line"
 
-            # 1. Optional remote Colab VLM chart parser when COLAB_GPU_URL is configured
-            if self.colab_settings and getattr(self.colab_settings, "colab_gpu_url", None):
+            # 1. Optional remote Colab VLM chart parser when COLAB_GPU_URL is configured.
+            # Skip tiny boxes (logos/stamps) and obvious digital signatures to avoid slow VLM calls.
+            lower_raw = f"{title} {raw_text}".lower()
+            looks_like_signature = any(
+                k in lower_raw for k in ("digitally signed", "chữ ký", "ký bởi", "người đại diện")
+            ) and not any(
+                k in lower_raw for k in ("biểu đồ", "chart", "doanh thu", "lợi nhuận", "%")
+            )
+            colab_chart_allowed = (
+                self.colab_settings
+                and getattr(self.colab_settings, "colab_gpu_url", None)
+                and getattr(self.colab_settings, "colab_chart_enabled", True)
+                and clip_rect.width >= 110
+                and clip_rect.height >= 75
+                and not looks_like_signature
+            )
+            if colab_chart_allowed:
                 try:
                     from .colab_client import ColabGPUError, parse_chart_remote
 
@@ -90,7 +105,11 @@ class ChartReader:
                         colorspace=pymupdf.csRGB,
                         alpha=False,
                     )
-                    parsed = parse_chart_remote(self.colab_settings, pix.tobytes("png"), title=title)
+                    parsed = parse_chart_remote(
+                        self.colab_settings,
+                        pix.tobytes("jpg", jpg_quality=90),
+                        title=title,
+                    )
                     chart_type = parsed.get("chart_type") or chart_type
                     unit = parsed.get("unit") or unit
                     title = parsed.get("title") or title
