@@ -50,7 +50,9 @@ class FinancialFactExtractor:
 
                 return extract_facts_from_structured_table(chunk)
             return []
-        if chunk.ocr_engine in {"vietocr", "colab_gpu"}:
+        if chunk.ocr_engine == "vietocr":
+            return []
+        if chunk.ocr_engine == "colab_gpu" and not chunk.financial_rows:
             return []
         if chunk.extraction_method == "chart" and chunk.chart_points:
             chart_facts = []

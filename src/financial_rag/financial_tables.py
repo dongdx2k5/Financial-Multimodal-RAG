@@ -5,6 +5,7 @@ No issuer-specific values. Every accepted value retains its row and PDF coordina
 
 import re
 import unicodedata
+from calendar import monthrange
 from datetime import date
 
 from .ingestion import _stable_id
@@ -132,6 +133,87 @@ def _format_period(dt: date, kind: str, span: str | None) -> tuple[str, str]:
     return f"{dt.year}-Q{(dt.month - 1) // 3 + 1}", "quarter"
 
 
+def _extract_reference_date(text: str) -> date | None:
+    folded = fold(text)
+    if m := re.search(r"ngay\s+(\d{1,2})\s+thang\s+(\d{1,2})\s+nam\s+(20\d{2})", folded):
+        day, month, year = map(int, m.groups())
+        try:
+            return date(year, month, day)
+        except ValueError:
+            pass
+    if m := re.search(r"\b(\d{1,2})/(\d{1,2})/(20\d{2})\b", folded):
+        day, month, year = map(int, m.groups())
+        try:
+            return date(year, month, day)
+        except ValueError:
+            pass
+    return None
+
+
+def _detect_relative_headers(page: PageContent, kind: str) -> list[tuple[list, date]]:
+    ref_dt = _extract_reference_date(page.text[:650])
+    if ref_dt is None:
+        return []
+    header_words = [
+        w
+        for w in page.words
+        if w[0] > page.width * 0.48 and w[1] < page.height * 0.30 and str(w[4]).strip()
+    ]
+    if not header_words:
+        return []
+    merged_boxes: list[list] = []
+    for _, line_words in spatial_lines(header_words):
+        cur: list | None = None
+        for w in line_words:
+            if cur is None:
+                cur = [w[0], w[1], w[2], w[3], str(w[4]).strip()]
+            elif w[0] - cur[2] <= 18:
+                cur[0] = min(cur[0], w[0])
+                cur[1] = min(cur[1], w[1])
+                cur[2] = max(cur[2], w[2])
+                cur[3] = max(cur[3], w[3])
+                cur[4] = f"{cur[4]} {str(w[4]).strip()}".strip()
+            else:
+                merged_boxes.append(cur)
+                cur = [w[0], w[1], w[2], w[3], str(w[4]).strip()]
+        if cur is not None:
+            merged_boxes.append(cur)
+
+    if kind == "balance":
+        prev_dt = date(ref_dt.year - 1, 12, 31)
+        targets = [
+            (("so cuoi ky", "cuoi ky"), ref_dt),
+            (("so dau ky", "dau ky"), prev_dt),
+        ]
+    else:
+        prev_year = ref_dt.year - 1
+        prev_day = min(ref_dt.day, monthrange(prev_year, ref_dt.month)[1])
+        prev_dt = date(prev_year, ref_dt.month, prev_day)
+        targets = [
+            (("ky nay",), ref_dt),
+            (("ky truoc",), prev_dt),
+        ]
+
+    matched: list[tuple[list, date]] = []
+    for phrases, dt in targets:
+        best = None
+        for box in merged_boxes:
+            label = re.sub(r"\s+", " ", fold(str(box[4]))).strip()
+            if any(phrase in label for phrase in phrases):
+                best = box
+                break
+        if best is None:
+            return []
+        matched.append((best, dt))
+
+    matched.sort(key=lambda item: item[0][0])
+    c0 = (matched[0][0][0] + matched[0][0][2]) / 2
+    c1 = (matched[1][0][0] + matched[1][0][2]) / 2
+    if c1 - c0 < page.width * 0.08:
+        return []
+    return matched
+
+
 def extract_statement(page: PageContent, document: Document, context: dict | None = None):
     kind = statement_kind(page.text)
     if not page.words or not page.width:
@@ -152,6 +234,10 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                 continue
             headers.append((w, dt))
     headers.sort(key=lambda item: item[0][0])
+    if len(headers) != 2 and kind:
+        rel_headers = _detect_relative_headers(page, kind)
+        if len(rel_headers) == 2:
+            headers = rel_headers
 
     span = _period_span(page.text[:650])
     is_continuation = False
@@ -250,12 +336,23 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
             max(w[3] for w in words) + 3,
         ]
         for col, (_, dt) in enumerate(headers):
-            tokens = [
-                w[4]
+            col_words = [
+                w
                 for w in words
                 if starts <= (w[0] + w[2]) / 2 <= ends
                 and (((w[0] + w[2]) / 2 < boundary) == (col == 0))
             ]
+            if page.ocr_engine == "colab_gpu" and any(
+                (col == 0 and w[2] > boundary + 4)
+                or (col == 1 and w[0] < boundary - 4)
+                or (
+                    len(str(w[4]).split()) > 1
+                    and len(re.findall(r"\d[\d.,]*", str(w[4]))) > 1
+                )
+                for w in col_words
+            ):
+                col_words = []
+            tokens = [w[4] for w in col_words]
             raw = "".join(tokens)
             value = money(raw)
             recognition_note = code_note

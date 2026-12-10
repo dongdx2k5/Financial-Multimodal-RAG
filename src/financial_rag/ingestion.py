@@ -664,7 +664,7 @@ class Chunker:
         chunks: list[Chunk] = []
         stitch_context: dict = {}
         for page in document.pages:
-            if page.ocr_engine in {"vietocr", "colab_gpu"}:
+            if page.ocr_engine == "vietocr":
                 # Whole-line OCR recognizers can span multiple numeric columns; keep as evidence only.
                 rows, warnings = [], [
                     f"{page.ocr_engine}: chỉ truy xuất bằng chứng; chưa tạo dữ kiện để tính toán."

@@ -126,3 +126,130 @@ def test_cashflow_does_not_clear_context_at_code_60():
     chunks = [c for c in Chunker(900, 120).split(doc) if c.financial_rows]
     assert [c.financial_rows[0]["metric_code"] for c in chunks] == ["60", "70"]
     assert chunks[1].page == 2
+
+
+def test_colab_gpu_relative_headers_extract_circular_200_and_pass_checks():
+    from financial_rag.extraction import FinancialFactExtractor
+
+    p_bal = PageContent(
+        page=7,
+        text=(
+            "Công ty Cổ phần Thế Giới Số\n"
+            "BÁO CÁO TÌNH HÌNH TÀI CHÍNH HỢP NHẤT GIỮA NIÊN ĐỘ\n"
+            "Tại ngày 30 tháng 6 năm 2026\n"
+            "VND"
+        ),
+        width=600.0,
+        height=800.0,
+        extraction_method="ocr",
+        ocr_engine="colab_gpu",
+        words=[
+            [350, 140, 420, 155, "Số cuối kỳ", 0, 0, 0],
+            [455, 140, 525, 155, "Số đầu kỳ", 0, 0, 1],
+            [60, 200, 210, 215, "A. TÀI SẢN NGẮN HẠN", 0, 1, 0],
+            [268, 200, 286, 215, "100", 0, 1, 1],
+            [340, 200, 425, 215, "11.975.057.778.415", 0, 1, 2],
+            [445, 200, 530, 215, "10.704.379.520.381", 0, 1, 3],
+            [60, 230, 210, 245, "B. TÀI SẢN DÀI HẠN", 0, 2, 0],
+            [268, 230, 286, 245, "200", 0, 2, 1],
+            [340, 230, 425, 245, "562.517.683.657", 0, 2, 2],
+            [445, 230, 530, 245, "554.975.366.538", 0, 2, 3],
+            [60, 260, 210, 275, "TỔNG CỘNG TÀI SẢN", 0, 3, 0],
+            [268, 260, 286, 275, "280", 0, 3, 1],
+            [340, 260, 425, 275, "12.537.575.462.072", 0, 3, 2],
+            [445, 260, 530, 275, "11.259.354.886.919", 0, 3, 3],
+            [60, 290, 210, 305, "C. NỢ PHẢI TRẢ", 0, 4, 0],
+            [268, 290, 286, 305, "300", 0, 4, 1],
+            [340, 290, 425, 305, "8.778.823.063.632", 0, 4, 2],
+            [445, 290, 530, 305, "7.786.988.527.374", 0, 4, 3],
+            [60, 320, 210, 335, "D. VỐN CHỦ SỞ HỮU", 0, 5, 0],
+            [268, 320, 286, 335, "400", 0, 5, 1],
+            [340, 320, 425, 335, "3.758.752.398.440", 0, 5, 2],
+            [445, 320, 530, 335, "3.472.366.359.545", 0, 5, 3],
+            [60, 350, 210, 365, "TỔNG CỘNG NGUỒN VỐN", 0, 6, 0],
+            [268, 350, 286, 365, "440", 0, 6, 1],
+            [340, 350, 425, 365, "12.537.575.462.072", 0, 6, 2],
+            [445, 350, 530, 365, "11.259.354.886.919", 0, 6, 3],
+        ],
+    )
+    p_inc = PageContent(
+        page=10,
+        text=(
+            "Công ty Cổ phần Thế Giới Số\n"
+            "BÁO CÁO KẾT QUẢ HOẠT ĐỘNG KINH DOANH HỢP NHẤT GIỮA NIÊN ĐỘ\n"
+            "Cho kỳ kế toán sáu tháng kết thúc ngày 30 tháng 6 năm 2026\n"
+            "VND"
+        ),
+        width=600.0,
+        height=800.0,
+        extraction_method="ocr",
+        ocr_engine="colab_gpu",
+        words=[
+            [365, 140, 415, 155, "Kỳ này", 0, 0, 0],
+            [465, 140, 520, 155, "Kỳ trước", 0, 0, 1],
+            [60, 200, 230, 215, "Doanh thu bán hàng", 0, 1, 0],
+            [268, 200, 286, 215, "01", 0, 1, 1],
+            [340, 200, 425, 215, "16.174.680.112.511", 0, 1, 2],
+            [445, 200, 530, 215, "11.446.811.281.915", 0, 1, 3],
+            [60, 230, 230, 245, "Các khoản giảm trừ doanh thu", 0, 2, 0],
+            [268, 230, 286, 245, "02", 0, 2, 1],
+            [340, 230, 425, 245, "401.168.437.055", 0, 2, 2],
+            [445, 230, 530, 245, "196.051.561.494", 0, 2, 3],
+            [60, 260, 230, 275, "Doanh thu thuần", 0, 3, 0],
+            [268, 260, 286, 275, "10", 0, 3, 1],
+            [340, 260, 425, 275, "15.773.511.675.456", 0, 3, 2],
+            [445, 260, 530, 275, "11.250.759.720.421", 0, 3, 3],
+            [60, 290, 230, 305, "Giá vốn hàng bán", 0, 4, 0],
+            [268, 290, 286, 305, "11", 0, 4, 1],
+            [340, 290, 425, 305, "14.026.945.357.352", 0, 4, 2],
+            [445, 290, 530, 305, "10.282.706.087.491", 0, 4, 3],
+            [60, 320, 230, 335, "Lợi nhuận gộp", 0, 5, 0],
+            [268, 320, 286, 335, "20", 0, 5, 1],
+            [340, 320, 425, 335, "1.746.566.318.104", 0, 5, 2],
+            [445, 320, 530, 335, "968.053.632.930", 0, 5, 3],
+        ],
+    )
+    doc = Document(
+        id="dgw-h1",
+        source="dgw.pdf",
+        pages=[p_bal, p_inc],
+        scope="consolidated",
+        ticker="DGW",
+        year=2026,
+    )
+    chunks = Chunker(900, 120).split(doc)
+    stmt_chunks = [c for c in chunks if c.financial_rows]
+    assert len(stmt_chunks) == 11
+
+    extractor = FinancialFactExtractor(allow_structured_table_facts=False)
+    facts = [f for c in chunks for f in extractor.extract(c)]
+    assert len(facts) == 22
+    assert any(f.statement == "income" and f.metric_code == "10" and f.period_label == "2026-H1" for f in facts)
+    assert any(f.statement == "balance" and f.metric_code == "280" and f.period_label == "2026-06-30" for f in facts)
+
+    checks = check_facts(facts)
+    passed = [c for c in checks if c.get("status") == "pass"]
+    assert len(passed) >= 8
+
+
+def test_colab_gpu_rejects_multi_column_spanning_numeric_box():
+    from financial_rag.financial_tables import extract_statement
+
+    page = PageContent(
+        page=1,
+        text="BÁO CÁO TÌNH HÌNH TÀI CHÍNH\nTại ngày 30 tháng 6 năm 2026\nVND",
+        width=600.0,
+        height=800.0,
+        extraction_method="ocr",
+        ocr_engine="colab_gpu",
+        words=[
+            [350, 140, 420, 155, "Số cuối kỳ", 0, 0, 0],
+            [455, 140, 525, 155, "Số đầu kỳ", 0, 0, 1],
+            [60, 200, 150, 215, "Tiền", 0, 1, 0],
+            [268, 200, 286, 215, "110", 0, 1, 1],
+            [350, 200, 510, 215, "1000 2000", 0, 1, 2],
+        ],
+    )
+    doc = Document(id="span-guard", source="x.pdf", pages=[page], scope="consolidated")
+    chunks, _ = extract_statement(page, doc)
+    assert chunks == []

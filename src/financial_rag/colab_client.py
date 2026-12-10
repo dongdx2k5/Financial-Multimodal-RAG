@@ -74,7 +74,22 @@ def _post_json(settings, path: str, payload: dict[str, Any], *, timeout: float |
             raise ColabGPUError("Colab GPU API từ chối xác thực; kiểm tra COLAB_API_TOKEN.") from exc
         if exc.code == 404:
             raise ColabGPUError(f"Endpoint Colab không tồn tại ({path}).") from exc
-        raise ColabGPUError(f"Colab GPU API trả lỗi HTTP {exc.code}.") from exc
+        detail = ""
+        try:
+            raw_body = exc.read(512).decode("utf-8", errors="replace").strip()
+            if raw_body:
+                try:
+                    parsed_body = json.loads(raw_body)
+                    if isinstance(parsed_body, dict) and parsed_body.get("detail"):
+                        detail = str(parsed_body["detail"]).strip()[:240]
+                    else:
+                        detail = raw_body[:240]
+                except ValueError:
+                    detail = raw_body[:240]
+        except (OSError, ValueError, UnicodeDecodeError):
+            detail = ""
+        suffix = f": {detail}" if detail else "."
+        raise ColabGPUError(f"Colab GPU API trả lỗi HTTP {exc.code}{suffix}") from exc
     except (URLError, TimeoutError, OSError) as exc:
         raise ColabGPUError(
             "Không kết nối được Google Colab GPU API hoặc đã hết thời gian chờ."

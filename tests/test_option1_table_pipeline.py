@@ -225,3 +225,34 @@ def test_option1_ingest_persists_table_json_facts_and_graph(tmp_path, monkeypatc
     # 3. Clean deletion removes tables JSON
     assert service.delete_document(doc_id) is True
     assert not tables_file.exists()
+
+
+def test_structured_table_skips_code_and_note_placeholder_columns():
+    cells = [
+        TableCell(row=0, col=0, text="TÀI SẢN", bbox=[10, 10, 180, 30]),
+        TableCell(row=0, col=1, text="col_2", bbox=[180, 10, 220, 30]),
+        TableCell(row=0, col=2, text="col_3", bbox=[220, 10, 260, 30]),
+        TableCell(row=0, col=3, text="Số cuối kỳ", bbox=[260, 10, 380, 30]),
+        TableCell(row=1, col=0, text="Tài sản ngắn hạn", bbox=[10, 30, 180, 50]),
+        TableCell(row=1, col=1, text="100", bbox=[180, 30, 220, 50]),
+        TableCell(row=1, col=2, text="5.1", bbox=[220, 30, 260, 50]),
+        TableCell(row=1, col=3, text="11.975.057.778.415", bbox=[260, 30, 380, 50]),
+    ]
+    chunk = Chunk(
+        id="chk-code-skip",
+        document_id="doc-1",
+        source="scan.pdf",
+        page=7,
+        text="TÀI SẢN",
+        table=table_cells_to_grid(cells),
+        table_unit="VND",
+        bbox=[10, 10, 380, 50],
+        extraction_method="ocr",
+        ocr_engine="colab_gpu",
+        table_structure_engine="slanet_plus",
+        table_cells=cells,
+    )
+    facts = extract_facts_from_structured_table(chunk)
+    assert len(facts) == 1
+    assert facts[0].period_label == "Số cuối kỳ"
+    assert facts[0].value == 11975057778415.0

@@ -330,3 +330,187 @@ def test_colab_server_batches_vietocr_and_skips_rec_when_det_only_works(monkeypa
     assert batch_calls == [2]
     assert [line["text"] for line in res["lines"]] == ["line-1", "line-2"]
     assert res["ocr_engine"] == "vietocr+rapidocr"
+
+
+def test_colab_server_builds_offline_vietocr_config_and_caches_error(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from scripts import colab_gpu_server as server
+
+    cfg_tr = server._build_vietocr_config("vgg_transformer", "/tmp/w.pth", "cuda:0")
+    assert cfg_tr["seq_modeling"] == "transformer"
+    assert cfg_tr["transformer"]["num_encoder_layers"] == 6
+    assert cfg_tr["transformer"]["dim_feedforward"] == 2048
+    assert cfg_tr["cnn"]["pretrained"] is False
+    assert set("ếạợỸ0123456789") <= set(cfg_tr["vocab"])
+
+    cfg_sq = server._build_vietocr_config("vgg_seq2seq", "/tmp/s.pth", "cpu")
+    assert cfg_sq["seq_modeling"] == "seq2seq"
+    assert cfg_sq["transformer"]["encoder_hidden"] == 256
+
+    fake_vietocr = ModuleType("vietocr")
+    fake_tool = ModuleType("vietocr.tool")
+    fake_pred_mod = ModuleType("vietocr.tool.predictor")
+    fake_pred_mod.Predictor = lambda cfg: cfg
+    fake_cfg_mod = ModuleType("vietocr.tool.config")
+    fake_cfg_mod.Cfg = dict
+    monkeypatch.setitem(sys.modules, "vietocr", fake_vietocr)
+    monkeypatch.setitem(sys.modules, "vietocr.tool", fake_tool)
+    monkeypatch.setitem(sys.modules, "vietocr.tool.predictor", fake_pred_mod)
+    monkeypatch.setitem(sys.modules, "vietocr.tool.config", fake_cfg_mod)
+
+    calls = 0
+
+    def fake_resolve(_arch):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("network blocked")
+
+    monkeypatch.setitem(server._STATE, "vietocr", None)
+    monkeypatch.setitem(server._STATE, "vietocr_error", None)
+    monkeypatch.setattr(server, "_resolve_vietocr_weights", fake_resolve)
+
+    with pytest.raises(RuntimeError, match="network blocked"):
+        server._get_vietocr()
+    # Second call uses cached error and does not retry downloads.
+    with pytest.raises(RuntimeError, match="network blocked"):
+        server._get_vietocr()
+    assert calls == 1
+    assert server.health()["models"]["vietocr_error"] == "RuntimeError: network blocked"
+
+
+def test_colab_server_resolve_vietocr_weights_cache_gdown_and_ssl_fallback(tmp_path, monkeypatch):
+    import ssl
+    import sys
+    from types import ModuleType
+
+    from scripts import colab_gpu_server as server
+
+    monkeypatch.setenv("COLAB_VIETOCR_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("COLAB_VIETOCR_WEIGHTS", raising=False)
+    monkeypatch.delenv("COLAB_VIETOCR_HF_REPO", raising=False)
+
+    # 1. Existing cached weights are reused without downloading.
+    cached = tmp_path / "vgg_transformer.pth"
+    cached.write_bytes(b"x" * 1_100_000)
+    assert server._resolve_vietocr_weights("vgg_transformer") == str(cached)
+    cached.unlink()
+
+    # 2. gdown downloads weights atomically when available.
+    fake_gdown = ModuleType("gdown")
+
+    def fake_gdown_dl(id, output, quiet=True):
+        with open(output, "wb") as f:
+            f.write(b"g" * 1_050_000)
+        return output
+
+    fake_gdown.download = fake_gdown_dl
+    monkeypatch.setitem(sys.modules, "gdown", fake_gdown)
+    assert server._resolve_vietocr_weights("vgg_transformer") == str(cached)
+    cached.unlink()
+
+    # 3. When gdown fails and vocr.vn has expired SSL, retries with unverified SSL context.
+    def fail_gdown(id, output, quiet=True):
+        raise RuntimeError("gdown unavailable")
+
+    fake_gdown.download = fail_gdown
+    ssl_attempts: list[object | None] = []
+
+    class _FakeResp:
+        def __init__(self, payload: bytes):
+            self._bio = io.BytesIO(payload)
+
+        def read(self, n=-1):
+            return self._bio.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=120, context=None):
+        ssl_attempts.append(context)
+        if context is None:
+            raise URLError(ssl.SSLCertVerificationError("certificate has expired"))
+        return _FakeResp(b"v" * 1_050_000)
+
+    monkeypatch.setattr(server.urllib.request, "urlopen", fake_urlopen)
+    resolved = server._resolve_vietocr_weights("vgg_transformer")
+    assert resolved == str(cached)
+    assert len(ssl_attempts) == 2
+    assert ssl_attempts[0] is None and ssl_attempts[1] is not None
+
+
+def test_colab_server_rapidocr_cpu_fallback_and_client_http_detail(monkeypatch):
+    import base64
+
+    from scripts import colab_gpu_server as server
+
+    class _FakePILImage:
+        width = 200
+        height = 100
+
+        def convert(self, _mode):
+            return self
+
+        def __array__(self, dtype=None):
+            import numpy as np
+
+            return np.zeros((self.height, self.width, 3), dtype=dtype or np.uint8)
+
+    import sys
+    from types import ModuleType
+
+    if "PIL" not in sys.modules:
+        fake_pil = ModuleType("PIL")
+        fake_image_mod = ModuleType("PIL.Image")
+        fake_image_mod.open = lambda _bio: _FakePILImage()
+        fake_pil.Image = fake_image_mod
+        monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+        monkeypatch.setitem(sys.modules, "PIL.Image", fake_image_mod)
+        b64 = base64.b64encode(b"fake").decode("ascii")
+    else:
+        from PIL import Image
+
+        img = Image.new("RGB", (200, 100), color="white")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    class BrokenGPUOCR:
+        def __call__(self, _bgr, **_kwargs):
+            raise RuntimeError("CUDA out of memory")
+
+    class HealthyCPUOCR:
+        def __call__(self, _bgr, **_kwargs):
+            return ([[[[10, 10], [80, 10], [80, 30], [10, 30]], "Doanh thu", 0.99]], None)
+
+    monkeypatch.setitem(server._STATE, "ocr", BrokenGPUOCR())
+    monkeypatch.setitem(server._STATE, "vietocr", None)
+    monkeypatch.setitem(server._STATE, "vietocr_error", "skip")
+    monkeypatch.setattr(server, "_get_doclayout", lambda: (_ for _ in ()).throw(RuntimeError("skip")))
+    monkeypatch.setattr(
+        server,
+        "_get_rapidocr",
+        lambda *, force_cpu=False: HealthyCPUOCR() if force_cpu else BrokenGPUOCR(),
+    )
+
+    ocr_res = server.remote_ocr(server.ImageRequest(image_base64=b64))
+    assert len(ocr_res["lines"]) == 1 and ocr_res["lines"][0]["text"] == "Doanh thu"
+
+    parse_res = server.parse_page(server.ImageRequest(image_base64=b64))
+    assert parse_res["lines"][0]["text"] == "Doanh thu"
+    monkeypatch.setitem(server._STATE, "vietocr_error", None)
+
+    err = HTTPError(
+        "https://x.trycloudflare.com/v1/page/parse",
+        500,
+        "Internal Server Error",
+        {},
+        io.BytesIO(json.dumps({"detail": "RuntimeError: ORT CUDA failed"}).encode("utf-8")),
+    )
+    monkeypatch.setattr("financial_rag.colab_client.urlopen", lambda *a, **k: (_ for _ in ()).throw(err))
+    with pytest.raises(ColabGPUError, match="ORT CUDA failed"):
+        synthesize(Settings(colab_gpu_url="https://x.trycloudflare.com"), "Q", "[1] Evidence")

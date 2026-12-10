@@ -122,11 +122,13 @@ def _is_non_metric_header(header_text: str) -> bool:
         return True
     return folded in {
         "stt",
+        "so thu tu",
         "tt",
         "ma",
         "ma so",
         "code",
         "thuyet minh",
+        "minh",
         "tm",
         "note",
         "notes",
@@ -305,9 +307,37 @@ def extract_facts_from_structured_table(chunk: Chunk) -> list[FinancialFact]:
     metric_col = _detect_metric_col(grid, header_rows)
     unit = chunk.table_unit or detect_table_unit(" ".join(columns) + " " + chunk.text[:300])
 
+    col_numeric_values: dict[int, list[tuple[str, float]]] = {}
+    for col_idx in range(num_cols):
+        if col_idx == metric_col:
+            continue
+        vals: list[tuple[str, float]] = []
+        for row in grid[header_rows:]:
+            if col_idx < len(row):
+                raw_cell = (row[col_idx] or "").strip()
+                parsed = parse_table_number(raw_cell)
+                if parsed is not None:
+                    vals.append((raw_cell, parsed))
+        col_numeric_values[col_idx] = vals
+
+    has_large_value_col = any(
+        any(abs(val) >= 10_000 for _, val in vals)
+        for vals in col_numeric_values.values()
+    )
+    code_like_cols: set[int] = set()
+    if has_large_value_col:
+        for col_idx, col_name in enumerate(columns):
+            if not re.fullmatch(r"col_\d+", col_name):
+                continue
+            vals = col_numeric_values.get(col_idx, [])
+            if vals and all(
+                abs(v) < 1000 and ("." in raw or "," not in raw) for raw, v in vals
+            ):
+                code_like_cols.add(col_idx)
+
     col_periods: dict[int, tuple[str, int | None, str | None]] = {}
     for col_idx, col_name in enumerate(columns):
-        if col_idx == metric_col:
+        if col_idx == metric_col or col_idx in code_like_cols:
             continue
         if header_rows == 0:
             col_periods[col_idx] = (
