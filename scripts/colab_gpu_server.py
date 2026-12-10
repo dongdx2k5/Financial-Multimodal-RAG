@@ -311,7 +311,7 @@ def _resolve_vietocr_weights(arch: str) -> str:
                 os.replace(part, target)
                 return str(target)
             errors.append(f"gdown {gdrive_id}: downloaded file missing or too small")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - gdown/requests raise custom exceptions; fall back to vocr.vn
             errors.append(f"gdown {gdrive_id}: {exc}")
         finally:
             part.unlink(missing_ok=True)
