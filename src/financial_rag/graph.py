@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from typing import Any
 
 import networkx as nx
 
@@ -8,6 +9,8 @@ from .storage import atomic_json
 
 
 class KnowledgeGraph:
+    backend_name: str = "networkx"
+
     def __init__(self, path: Path):
         self.path = path
         self.graph = nx.MultiDiGraph()
@@ -108,3 +111,157 @@ class KnowledgeGraph:
             if source in allowed and target in allowed
         ]
         return GraphExport(nodes=nodes, edges=edges[:limit])
+
+    def stats(self) -> tuple[int, int]:
+        return self.graph.number_of_nodes(), self.graph.number_of_edges()
+
+    def get_report(self, document_id: str) -> dict[str, Any] | None:
+        attrs = self.graph.nodes.get(document_id)
+        if not attrs or attrs.get("kind") != "Report":
+            return None
+        return {"id": document_id, **attrs}
+
+    def list_reports(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": node,
+                "name": attrs.get("name") or Path(attrs["source"]).name,
+                "ticker": attrs.get("ticker"),
+                "year": attrs.get("year"),
+                "scope": attrs.get("scope", "unknown"),
+            }
+            for node, attrs in self.graph.nodes(data=True)
+            if attrs.get("kind") == "Report"
+        ]
+
+    def get_chunk(self, chunk_id: str) -> dict[str, Any] | None:
+        attrs = self.graph.nodes.get(chunk_id)
+        if not attrs or attrs.get("kind") != "Chunk":
+            return None
+        return {"id": chunk_id, **attrs}
+
+    def get_fact(self, fact_id: str) -> FinancialFact | None:
+        attrs = self.graph.nodes.get(fact_id)
+        if not attrs or attrs.get("kind") != "Fact":
+            return None
+        return FinancialFact(id=fact_id, **{k: v for k, v in attrs.items() if k != "kind"})
+
+    def get_facts(
+        self,
+        document_id: str,
+        *,
+        statement: str | None = None,
+        metric_code: str | None = None,
+    ) -> list[FinancialFact]:
+        facts: list[FinancialFact] = []
+        for node, attrs in self.graph.nodes(data=True):
+            if attrs.get("kind") != "Fact" or attrs.get("document_id") != document_id:
+                continue
+            if statement is not None and attrs.get("statement") != statement:
+                continue
+            if metric_code is not None and attrs.get("metric_code") != metric_code:
+                continue
+            facts.append(FinancialFact(id=node, **{k: v for k, v in attrs.items() if k != "kind"}))
+        return facts
+
+    def get_fact_dicts(self, document_id: str) -> list[dict[str, Any]]:
+        return [
+            {"id": node, **attrs}
+            for node, attrs in self.graph.nodes(data=True)
+            if attrs.get("kind") == "Fact" and attrs.get("document_id") == document_id
+        ]
+
+    def update_fact(
+        self,
+        fact_id: str,
+        *,
+        value: float | None = None,
+        raw_value: str | None = None,
+        quality: str | None = None,
+        recognition_note: str | None = None,
+    ) -> FinancialFact | None:
+        attrs = self.graph.nodes.get(fact_id)
+        if not attrs or attrs.get("kind") != "Fact":
+            return None
+        if value is not None:
+            attrs["value"] = float(value)
+        if raw_value is not None:
+            attrs["raw_value"] = raw_value
+        if quality is not None:
+            attrs["quality"] = quality
+        if recognition_note is not None:
+            attrs["recognition_note"] = recognition_note
+        self.save()
+        return FinancialFact(id=fact_id, **{k: v for k, v in attrs.items() if k != "kind"})
+
+    def bulk_update_fact_qualities(self, updates: dict[str, str]) -> None:
+        changed = False
+        for fact_id, quality in updates.items():
+            attrs = self.graph.nodes.get(fact_id)
+            if attrs and attrs.get("kind") == "Fact":
+                attrs["quality"] = quality
+                changed = True
+        if changed:
+            self.save()
+
+    def metric_boost_chunks(
+        self, query_words: set[str], document_id: str | None = None
+    ) -> dict[str, float]:
+        from .financial_tables import fold
+
+        boosts: dict[str, float] = {}
+        for node, attrs in self.graph.nodes(data=True):
+            if attrs.get("kind") != "Metric":
+                continue
+            words = set(fold(attrs["name"]).split())
+            match = len(words & query_words) / max(len(words), 1)
+            if match < 0.6:
+                continue
+            for fact in self.graph.predecessors(node):
+                if document_id and self.graph.nodes[fact].get("document_id") != document_id:
+                    continue
+                for target in self.graph.successors(fact):
+                    if self.graph.nodes[target].get("kind") == "Chunk":
+                        boosts[target] = boosts.get(target, 0.0) + 0.35 * match
+        return boosts
+
+    def export_document(self, document_id: str, limit: int = 250) -> dict[str, Any] | None:
+        graph = self.graph
+        if graph.nodes.get(document_id, {}).get("kind") != "Report":
+            return None
+        owned = [
+            node
+            for node, attrs in graph.nodes(data=True)
+            if attrs.get("document_id") == document_id
+            or node == document_id
+            or (attrs.get("kind") in {"Fact", "Chunk"} and graph.has_edge(document_id, node))
+        ]
+        related = set(owned)
+        for node in owned:
+            for neighbor in list(graph.successors(node)) + list(graph.predecessors(node)):
+                if graph.nodes[neighbor].get("kind") in {"Metric", "Company", "Period"}:
+                    related.add(neighbor)
+        ordered = sorted(
+            related,
+            key=lambda node: (node != document_id, graph.nodes[node].get("kind", ""), node),
+        )
+        selected = set(ordered[: min(max(limit, 1), 1000)])
+        nodes = [
+            {"id": node, **{k: v for k, v in graph.nodes[node].items() if k != "source"}}
+            for node in ordered
+            if node in selected
+        ]
+        edges = [
+            {"source": a, "target": b, **attrs}
+            for a, b, attrs in graph.edges(data=True)
+            if a in selected and b in selected
+        ]
+        return {
+            "nodes": nodes,
+            "edges": edges,
+            "total_nodes": len(related),
+            "truncated": len(selected) < len(related),
+        }
+
+    def close(self) -> None:
+        return None

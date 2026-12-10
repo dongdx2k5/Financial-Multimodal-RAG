@@ -18,6 +18,10 @@ class LayoutDetectionError(RuntimeError):
     """Raised when the optional layout detector is missing or returns invalid output."""
 
 
+DOCLAYOUT_FIGURE_CLASS = 3
+DOCLAYOUT_TABLE_CLASS = 5
+
+
 def normalize_box(bbox: list[float] | tuple[float, ...], width: float, height: float) -> list[float] | None:
     x0, y0, x1, y1 = bbox
     x0 = max(0.0, min(float(x0), float(width)))
@@ -99,7 +103,7 @@ def detect_heuristic_layout(page: pymupdf.Page) -> dict[str, list[list[float]]]:
 
 
 class YOLOLayoutDetector:
-    """Lazy ONNX Runtime detector for 2-class layout (0: table, 1: chart)."""
+    """Lazy ONNX Runtime detector supporting 2-class YOLOv8 and DocLayout-YOLO-DocStructBench."""
 
     def __init__(
         self,
@@ -108,11 +112,17 @@ class YOLOLayoutDetector:
         imgsz: int = 1024,
         conf_threshold: float = 0.35,
         iou_threshold: float = 0.45,
+        layout_format: str = "auto",
+        table_class_ids: tuple[int, ...] | None = None,
+        chart_class_ids: tuple[int, ...] | None = None,
     ):
         self.model_path = Path(model_path) if model_path else None
         self.imgsz = imgsz
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
+        self.layout_format = layout_format
+        self.table_class_ids = table_class_ids
+        self.chart_class_ids = chart_class_ids
         self._session = None
 
     def _load_session(self):
@@ -160,7 +170,6 @@ class YOLOLayoutDetector:
 
     def detect(self, page: pymupdf.Page) -> dict[str, list[list[float]]]:
         import numpy as np
-        from PIL import Image
 
         session = self._load_session()
         rotation = page.rotation
@@ -169,37 +178,70 @@ class YOLOLayoutDetector:
             page_rect = page.rect
             scale = min(self.imgsz / max(page_rect.width, 1.0), self.imgsz / max(page_rect.height, 1.0))
             pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False)
-            image = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            canvas = Image.new("RGB", (self.imgsz, self.imgsz), (114, 114, 114))
-            canvas.paste(image, (0, 0))
-            arr = np.asarray(canvas, dtype=np.float32) / 255.0
+            img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+            canvas = np.full((self.imgsz, self.imgsz, 3), 114, dtype=np.float32)
+            h = min(pix.height, self.imgsz)
+            w = min(pix.width, self.imgsz)
+            canvas[:h, :w] = img[:h, :w]
+            arr = canvas / 255.0
             tensor = np.transpose(arr, (2, 0, 1))[None, ...]
             input_name = session.get_inputs()[0].name
             outputs = session.run(None, {input_name: tensor})[0]
             preds = np.squeeze(outputs, axis=0)
-            if preds.shape[0] < preds.shape[1]:
-                preds = preds.T  # Shape (N, 4 + num_classes)
-            if preds.ndim != 2 or preds.shape[1] < 6:
+            if preds.ndim != 2:
                 raise LayoutDetectionError("Output của model YOLO ONNX không đúng định dạng.")
-            xywh = preds[:, :4]
-            class_scores = preds[:, 4:6]
-            class_ids = np.argmax(class_scores, axis=1)
-            confidences = class_scores[np.arange(len(class_scores)), class_ids]
-            mask = confidences >= self.conf_threshold
-            if not np.any(mask):
-                return {"tables": [], "charts": []}
-            xywh = xywh[mask]
-            confidences = confidences[mask]
-            class_ids = class_ids[mask]
-            boxes_xyxy = np.empty_like(xywh)
-            boxes_xyxy[:, 0] = (xywh[:, 0] - xywh[:, 2] / 2) / scale
-            boxes_xyxy[:, 1] = (xywh[:, 1] - xywh[:, 3] / 2) / scale
-            boxes_xyxy[:, 2] = (xywh[:, 0] + xywh[:, 2] / 2) / scale
-            boxes_xyxy[:, 3] = (xywh[:, 1] + xywh[:, 3] / 2) / scale
+            if preds.shape[0] < preds.shape[1] and not (
+                self.layout_format == "doclayout_yolo" and preds.shape[1] == 6
+            ):
+                preds = preds.T  # Shape (N, 4 + num_classes) or (N, 6)
+            if preds.shape[1] < 6:
+                raise LayoutDetectionError("Output của model YOLO ONNX không đúng định dạng.")
+
+            is_post_nms = self.layout_format == "doclayout_yolo" or (
+                self.layout_format == "auto"
+                and preds.shape[1] == 6
+                and 0 < preds.shape[0] <= 1000
+                and bool(np.allclose(preds[:, 5], np.round(preds[:, 5])))
+            )
+
+            if is_post_nms:
+                confidences = preds[:, 4]
+                class_ids = np.rint(preds[:, 5]).astype(int)
+                mask = confidences >= self.conf_threshold
+                if not np.any(mask):
+                    return {"tables": [], "charts": []}
+                boxes_xyxy = preds[mask, :4] / scale
+                confidences = confidences[mask]
+                class_ids = class_ids[mask]
+                table_ids = self.table_class_ids or (DOCLAYOUT_TABLE_CLASS,)
+                chart_ids = self.chart_class_ids or (DOCLAYOUT_FIGURE_CLASS,)
+            else:
+                xywh = preds[:, :4]
+                num_classes = preds.shape[1] - 4
+                class_scores = preds[:, 4:]
+                class_ids = np.argmax(class_scores, axis=1)
+                confidences = class_scores[np.arange(len(class_scores)), class_ids]
+                mask = confidences >= self.conf_threshold
+                if not np.any(mask):
+                    return {"tables": [], "charts": []}
+                xywh = xywh[mask]
+                confidences = confidences[mask]
+                class_ids = class_ids[mask]
+                boxes_xyxy = np.empty_like(xywh)
+                boxes_xyxy[:, 0] = (xywh[:, 0] - xywh[:, 2] / 2) / scale
+                boxes_xyxy[:, 1] = (xywh[:, 1] - xywh[:, 3] / 2) / scale
+                boxes_xyxy[:, 2] = (xywh[:, 0] + xywh[:, 2] / 2) / scale
+                boxes_xyxy[:, 3] = (xywh[:, 1] + xywh[:, 3] / 2) / scale
+                if num_classes >= 10:
+                    table_ids = self.table_class_ids or (DOCLAYOUT_TABLE_CLASS,)
+                    chart_ids = self.chart_class_ids or (DOCLAYOUT_FIGURE_CLASS,)
+                else:
+                    table_ids = self.table_class_ids or (0,)
+                    chart_ids = self.chart_class_ids or (1,)
 
             result: dict[str, list[list[float]]] = {"tables": [], "charts": []}
-            for cls_id, label in [(0, "tables"), (1, "charts")]:
-                cls_mask = class_ids == cls_id
+            for target_ids, label in [(table_ids, "tables"), (chart_ids, "charts")]:
+                cls_mask = np.isin(class_ids, target_ids)
                 if not np.any(cls_mask):
                     continue
                 cls_boxes = boxes_xyxy[cls_mask]

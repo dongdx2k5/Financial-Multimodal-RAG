@@ -18,11 +18,16 @@ from .models import Chunk, Document, FinancialFact, TableCell
 
 
 class FinancialSQLiteStore:
+    backend_name: str = "sqlite_fts5"
+
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = RLock()
         self._init_db()
+
+    def close(self) -> None:
+        return None
 
     @contextmanager
     def _connection(self):

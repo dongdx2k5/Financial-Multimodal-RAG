@@ -1,10 +1,19 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 import networkx as nx
 import pytest
 
 from financial_rag.answers import factual_answer
+from financial_rag.graph import KnowledgeGraph
 from financial_rag.models import Chunk, FinancialFact
+
+
+def _wrap_graph(graph: nx.MultiDiGraph) -> KnowledgeGraph:
+    kg = KnowledgeGraph.__new__(KnowledgeGraph)
+    kg.path = Path("unused.json")
+    kg.graph = graph
+    return kg
 
 
 def fake_service():
@@ -40,7 +49,7 @@ def fake_service():
         graph.add_node(fact.id, kind="Fact", **fact.model_dump(exclude={"id"}))
         chunks.append(chunk)
     return SimpleNamespace(
-        graph=SimpleNamespace(graph=graph), retriever=SimpleNamespace(chunks=chunks)
+        graph=_wrap_graph(graph), retriever=SimpleNamespace(chunks=chunks)
     )
 
 
@@ -115,7 +124,7 @@ def test_opening_balance_accepts_prior_dec_31():
         )
         graph.add_node(fact.id, kind="Fact", **fact.model_dump(exclude={"id"}))
         chunks.append(chunk)
-    svc = SimpleNamespace(graph=SimpleNamespace(graph=graph), retriever=SimpleNamespace(chunks=chunks))
+    svc = SimpleNamespace(graph=_wrap_graph(graph), retriever=SimpleNamespace(chunks=chunks))
     res = factual_answer(svc, "Tổng tài sản đầu năm 2026", "report")
     assert res is not None and res.mode == "structured" and "95 VND" in res.answer
 
@@ -152,7 +161,7 @@ def test_balance_sheet_ratio_query():
         )
         graph.add_node(fact.id, kind="Fact", **fact.model_dump(exclude={"id"}))
         chunks.append(chunk)
-    svc = SimpleNamespace(graph=SimpleNamespace(graph=graph), retriever=SimpleNamespace(chunks=chunks))
+    svc = SimpleNamespace(graph=_wrap_graph(graph), retriever=SimpleNamespace(chunks=chunks))
     res = factual_answer(svc, "Hệ số nợ trên vốn chủ sở hữu", "report")
     assert res is not None and res.mode == "calculation" and "50,00 %" in res.answer
 

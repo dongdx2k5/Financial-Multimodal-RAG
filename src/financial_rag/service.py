@@ -19,8 +19,23 @@ class FinancialRAGService:
         self.settings = settings
         self.lock = RLock()
         self._ingest_lock = RLock()
-        self.store = FinancialSQLiteStore(settings.index_dir / "financial.db")
-        self.graph = KnowledgeGraph(settings.index_dir / "graph.json")
+        if settings.storage_backend == "postgres":
+            from .postgres_store import FinancialPostgresStore
+
+            self.store = FinancialPostgresStore(settings.postgres_dsn)
+        else:
+            self.store = FinancialSQLiteStore(settings.index_dir / "financial.db")
+        if settings.graph_backend == "neo4j":
+            from .neo4j_graph import Neo4jKnowledgeGraph
+
+            self.graph = Neo4jKnowledgeGraph(
+                uri=settings.neo4j_uri,
+                user=settings.neo4j_user,
+                password=settings.neo4j_password,
+                database=settings.neo4j_database,
+            )
+        else:
+            self.graph = KnowledgeGraph(settings.index_dir / "graph.json")
         self.retriever = HybridRetriever(
             settings.index_dir / "chunks.json",
             self.graph,
@@ -41,11 +56,15 @@ class FinancialRAGService:
             table_model_path=settings.table_model_path,
             layout_backend=settings.layout_backend,
             layout_model_path=settings.layout_model_path,
+            layout_format=settings.layout_format,
             chart_extraction_enabled=settings.chart_extraction_enabled,
+            colab_table_pipeline_enabled=settings.colab_table_pipeline_enabled,
             colab_settings=settings,
         )
         self.chunker = Chunker(settings.chunk_size, settings.chunk_overlap)
-        self.extractor = FinancialFactExtractor()
+        self.extractor = FinancialFactExtractor(
+            allow_structured_table_facts=settings.extract_structured_table_facts
+        )
 
     def ingest(
         self, path, ticker: str | None = None, year: int | None = None, name=None, progress=None
@@ -100,6 +119,30 @@ class FinancialRAGService:
             except ColabGPUError as exc:
                 warnings.append(f"Chưa tạo được embedding trên Colab GPU ({exc}); dùng chỉ mục cục bộ.")
 
+        from .table_facts import structured_table_to_json
+
+        exported_tables: list[dict] = []
+        for page in document.pages:
+            if page.structured_tables:
+                for idx, st in enumerate(page.structured_tables):
+                    exported_tables.append(
+                        structured_table_to_json(
+                            st, page=page.page, table_index=idx, page_text=page.text
+                        )
+                    )
+            elif page.tables:
+                for idx, raw_tbl in enumerate(page.tables):
+                    exported_tables.append(
+                        {
+                            "page": page.page,
+                            "table_index": idx,
+                            "bbox": page.table_bboxes[idx] if idx < len(page.table_bboxes) else None,
+                            "engine": "pymupdf",
+                            "region_source": "pymupdf",
+                            "grid": raw_tbl,
+                        }
+                    )
+
         metadata = {
             **document.model_dump(exclude={"pages"}),
             "checks": checks,
@@ -109,14 +152,18 @@ class FinancialRAGService:
             "statement_rows": sum(bool(c.financial_rows) for c in chunks),
             "ocr_engines": sorted({p.ocr_engine for p in document.pages if p.ocr_engine}),
             "structured_tables": sum(len(p.structured_tables) for p in document.pages),
+            "tables_exported": len(exported_tables),
             "charts": sum(len(p.chart_results) for p in document.pages),
             "embeddings": len(embedding_rows),
         }
         meta_path = self.settings.data_dir / "processed" / "reports" / f"{document.id}.json"
         meta_path.parent.mkdir(parents=True, exist_ok=True)
+        tables_path = self.settings.data_dir / "processed" / "tables" / f"{document.id}.json"
+        tables_path.parent.mkdir(parents=True, exist_ok=True)
 
         with self.lock:
             atomic_json(meta_path, metadata)
+            atomic_json(tables_path, {"document_id": document.id, "tables": exported_tables})
             self.store.save_document(document, metadata=metadata)
             self.graph.add_document(document, chunks, facts)
             self.retriever.upsert(chunks)
@@ -139,12 +186,18 @@ class FinancialRAGService:
             "scope": document.scope,
             "ocr_engines": metadata["ocr_engines"],
             "structured_tables": metadata["structured_tables"],
+            "tables_exported": metadata["tables_exported"],
         }
+
+    def close(self) -> None:
+        self.graph.close()
+        if hasattr(self.store, "close"):
+            self.store.close()
 
     def delete_document(self, document_id: str) -> bool:
         with self.lock:
-            attrs = self.graph.graph.nodes.get(document_id, {})
-            if attrs.get("kind") != "Report" and not self.store.get_document_metadata(document_id):
+            attrs = self.graph.get_report(document_id) or {}
+            if not attrs and not self.store.get_document_metadata(document_id):
                 return False
             deleted = self.store.delete_document(document_id)
             source_path = Path(deleted["source"]) if deleted else (
@@ -154,6 +207,8 @@ class FinancialRAGService:
             self.retriever.remove_document(document_id)
             meta_path = self.settings.data_dir / "processed" / "reports" / f"{document_id}.json"
             meta_path.unlink(missing_ok=True)
+            tables_path = self.settings.data_dir / "processed" / "tables" / f"{document_id}.json"
+            tables_path.unlink(missing_ok=True)
             if (
                 source_path
                 and (not deleted or not deleted.get("source_shared"))
@@ -184,21 +239,15 @@ class FinancialRAGService:
                 quality=quality,
                 recognition_note=recognition_note,
             )
-            if fact_id in self.graph.graph.nodes:
-                attrs = self.graph.graph.nodes[fact_id]
-                if value is not None:
-                    attrs["value"] = float(value)
-                if effective_raw is not None:
-                    attrs["raw_value"] = effective_raw
-                if quality is not None:
-                    attrs["quality"] = quality
-                if recognition_note is not None:
-                    attrs["recognition_note"] = recognition_note
-                if updated is None:
-                    updated = FinancialFact(
-                        id=fact_id, **{k: v for k, v in attrs.items() if k != "kind"}
-                    )
-                self.graph.save()
+            graph_updated = self.graph.update_fact(
+                fact_id,
+                value=value,
+                raw_value=effective_raw,
+                quality=quality,
+                recognition_note=recognition_note,
+            )
+            if updated is None:
+                updated = graph_updated
             if updated is None:
                 return None
             doc_id = updated.document_id
@@ -208,22 +257,19 @@ class FinancialRAGService:
 
                 doc_facts = self.store.load_facts(doc_id)
                 if not doc_facts:
-                    doc_facts = [
-                        FinancialFact(id=n, **{k: v for k, v in a.items() if k != "kind"})
-                        for n, a in self.graph.graph.nodes(data=True)
-                        if a.get("kind") == "Fact" and a.get("document_id") == doc_id
-                    ]
+                    doc_facts = self.graph.get_facts(doc_id)
                 prior_verified = {f.id for f in doc_facts if f.quality == "verified"}
                 checks = check_facts(doc_facts)
+                quality_updates: dict[str, str] = {}
                 for item in doc_facts:
                     if item.id in prior_verified and item.quality != "needs_review":
                         item.quality = "verified"
                     if item.id == updated.id:
                         updated.quality = item.quality
-                    if item.id in self.graph.graph.nodes:
-                        self.graph.graph.nodes[item.id]["quality"] = item.quality
+                    quality_updates[item.id] = item.quality
                     self.store.update_fact(item.id, quality=item.quality)
-                self.graph.save()
+                if quality_updates:
+                    self.graph.bulk_update_fact_qualities(quality_updates)
                 self.store.update_document_checks(doc_id, checks)
                 meta_path = self.settings.data_dir / "processed" / "reports" / f"{doc_id}.json"
                 if meta_path.exists():
@@ -245,14 +291,9 @@ class FinancialRAGService:
             def pick_fact(doc_id: str) -> FinancialFact:
                 facts = self.store.get_facts_by_code(doc_id, statement, metric_code)
                 if not facts:
-                    facts = [
-                        FinancialFact(id=n, **{k: v for k, v in a.items() if k != "kind"})
-                        for n, a in self.graph.graph.nodes(data=True)
-                        if a.get("kind") == "Fact"
-                        and a.get("document_id") == doc_id
-                        and a.get("statement") == statement
-                        and a.get("metric_code") == metric_code
-                    ]
+                    facts = self.graph.get_facts(
+                        doc_id, statement=statement, metric_code=metric_code
+                    )
                 if period_label:
                     facts = [f for f in facts if f.period_label == period_label]
                 if not facts:

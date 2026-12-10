@@ -40,10 +40,17 @@ def normalize_metric(raw: str) -> str:
 class FinancialFactExtractor:
     """Deterministic extraction with source provenance; no language-model calls."""
 
+    def __init__(self, *, allow_structured_table_facts: bool = False):
+        self.allow_structured_table_facts = allow_structured_table_facts
+
     def extract(self, chunk: Chunk) -> list[FinancialFact]:
-        # Experimental structure recognition is evidence, not an approved financial mapping.
-        # Merged headers / period semantics must be validated before arithmetic is allowed.
-        if chunk.table_structure_engine or chunk.ocr_engine in {"vietocr", "colab_gpu"}:
+        if chunk.table_structure_engine:
+            if self.allow_structured_table_facts and (chunk.table_cells or chunk.table):
+                from .table_facts import extract_facts_from_structured_table
+
+                return extract_facts_from_structured_table(chunk)
+            return []
+        if chunk.ocr_engine in {"vietocr", "colab_gpu"}:
             return []
         if chunk.extraction_method == "chart" and chunk.chart_points:
             chart_facts = []

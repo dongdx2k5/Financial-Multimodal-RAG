@@ -37,7 +37,9 @@ class DocumentLoader:
         table_model_path=None,
         layout_backend="none",
         layout_model_path=None,
+        layout_format="auto",
         chart_extraction_enabled=True,
+        colab_table_pipeline_enabled=False,
         colab_settings=None,
     ):
         self.ocr_enabled = ocr_enabled
@@ -47,9 +49,9 @@ class DocumentLoader:
         self.best_tessdata = best_tessdata
         if ocr_backend not in {"tesseract", "vietocr", "colab_gpu"}:
             raise ValueError("Unsupported OCR backend")
-        if table_backend not in {"none", "slanet_plus"}:
+        if table_backend not in {"none", "slanet_plus", "colab_gpu"}:
             raise ValueError("Unsupported table backend")
-        if layout_backend not in {"none", "heuristic", "yolo"}:
+        if layout_backend not in {"none", "heuristic", "yolo", "colab_gpu"}:
             raise ValueError("Unsupported layout backend")
         self.ocr_backend = ocr_backend
         self.fallback_to_tesseract = fallback_to_tesseract
@@ -59,7 +61,9 @@ class DocumentLoader:
         self.table_model_path = table_model_path
         self.layout_backend = layout_backend
         self.layout_model_path = layout_model_path
+        self.layout_format = layout_format
         self.chart_extraction_enabled = chart_extraction_enabled
+        self.colab_table_pipeline_enabled = colab_table_pipeline_enabled
         self.colab_settings = colab_settings
         self._vietocr = None
         self._table_model = None
@@ -89,7 +93,9 @@ class DocumentLoader:
             identity(self.table_model_path),
             self.layout_backend,
             identity(self.layout_model_path),
+            self.layout_format,
             self.chart_extraction_enabled,
+            self.colab_table_pipeline_enabled,
         ]
         return hashlib.sha256(json.dumps(config).encode()).hexdigest()[:20]
 
@@ -127,6 +133,76 @@ class DocumentLoader:
         finally:
             page.set_rotation(rotation)
 
+    def _colab_page_parse(self, page, dpi: int = 200):
+        from .colab_client import parse_page_remote
+        from .ocr_backends import pixel_box_to_pdf
+
+        if not self.colab_settings:
+            raise RuntimeError("Thiếu cấu hình Colab GPU API.")
+        rotation = page.rotation
+        try:
+            page.set_rotation(0)
+            scale = dpi / 72.0
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False)
+            payload = parse_page_remote(self.colab_settings, pix.tobytes("png"), dpi=dpi)
+            spans = []
+            for item in payload.get("lines", []):
+                text = str(item.get("text") or "").strip()
+                raw_box = item.get("bbox")
+                if not text or not raw_box:
+                    continue
+                pdf_box = pixel_box_to_pdf(raw_box, page, scale, (pix.x, pix.y))
+                conf = item.get("confidence")
+                spans.append(
+                    OCRSpan(text=text, bbox=pdf_box, confidence=float(conf) if conf is not None else None)
+                )
+            table_bboxes = [
+                pixel_box_to_pdf(box, page, scale, (pix.x, pix.y))
+                for box in payload.get("tables", [])
+                if box
+            ]
+            chart_bboxes = [
+                pixel_box_to_pdf(box, page, scale, (pix.x, pix.y))
+                for box in payload.get("charts", [])
+                if box
+            ]
+            structured_tables = []
+            for tbl in payload.get("structured_tables", []):
+                raw_tbl_box = tbl.get("bbox")
+                if not raw_tbl_box:
+                    continue
+                tbl_box = pixel_box_to_pdf(raw_tbl_box, page, scale, (pix.x, pix.y))
+                mapped_cells = []
+                for cell in tbl.get("cells", []):
+                    raw_cell_box = cell.get("bbox")
+                    if not raw_cell_box:
+                        continue
+                    mapped_cells.append(
+                        {
+                            "row": int(cell["row"]),
+                            "col": int(cell["col"]),
+                            "row_span": int(cell.get("row_span", 1)),
+                            "col_span": int(cell.get("col_span", 1)),
+                            "text": str(cell.get("text") or ""),
+                            "bbox": pixel_box_to_pdf(raw_cell_box, page, scale, (pix.x, pix.y)),
+                            "confidence": cell.get("confidence"),
+                        }
+                    )
+                structured_tables.append(
+                    StructuredTable.model_validate(
+                        {
+                            "bbox": tbl_box,
+                            "cells": mapped_cells,
+                            "engine": str(tbl.get("engine") or "slanet_plus"),
+                            "region_source": str(tbl.get("region_source") or "doclayout_yolo"),
+                            "warnings": list(tbl.get("warnings", [])),
+                        }
+                    )
+                )
+            return spans, table_bboxes, chart_bboxes, structured_tables, payload.get("warnings", [])
+        finally:
+            page.set_rotation(rotation)
+
     def _extract_page(
         self, page, *, statement_hint: str | None = None, document_stub: Document | None = None
     ) -> tuple[PageContent, bool]:
@@ -151,11 +227,37 @@ class DocumentLoader:
             use_colab_ocr and self.colab_settings and getattr(self.colab_settings, "colab_gpu_url", None)
         )
         active_backend = "colab_gpu" if attempted_colab else self.ocr_backend
+        remote_table_bboxes, remote_chart_bboxes, remote_structured_tables = [], [], []
+        use_colab_page_pipeline = bool(
+            attempted_colab
+            and (
+                self.colab_table_pipeline_enabled
+                or self.table_backend == "colab_gpu"
+                or self.layout_backend == "colab_gpu"
+            )
+        )
         if needs_ocr and self.ocr_enabled:
             try:
                 if attempted_colab:
                     cacheable = False  # Remote OCR results depend on live Colab worker state.
-                    spans, remote_warnings = self._colab_gpu_ocr(page, dpi=200)
+                    if use_colab_page_pipeline:
+                        from .colab_client import ColabGPUError
+
+                        try:
+                            (
+                                spans,
+                                remote_table_bboxes,
+                                remote_chart_bboxes,
+                                remote_structured_tables,
+                                remote_warnings,
+                            ) = self._colab_page_parse(page, dpi=200)
+                        except ColabGPUError as pipe_exc:
+                            warnings.append(
+                                f"Trang {page.number + 1}: Colab page/parse fallback sang /v1/ocr ({pipe_exc})."
+                            )
+                            spans, remote_warnings = self._colab_gpu_ocr(page, dpi=200)
+                    else:
+                        spans, remote_warnings = self._colab_gpu_ocr(page, dpi=200)
                     if not any(s.text.strip() for s in spans):
                         raise RuntimeError("Colab GPU OCR không nhận được dòng chữ nào")
                     text = "\n".join(s.text for s in spans)
@@ -214,19 +316,29 @@ class DocumentLoader:
         except (RuntimeError, ValueError, TypeError):
             warnings.append(f"Trang {page.number + 1}: không trích xuất được bảng gốc.")
 
-        if self.layout_backend == "heuristic":
+        if remote_table_bboxes and not table_bboxes:
+            table_bboxes = remote_table_bboxes
+        if remote_chart_bboxes:
+            chart_bboxes = remote_chart_bboxes
+
+        if self.layout_backend == "heuristic" or (
+            self.layout_backend == "colab_gpu" and not needs_ocr
+        ):
             from .layout_detector import detect_heuristic_layout
 
             layout = detect_heuristic_layout(page)
             if not table_bboxes:
                 table_bboxes = layout["tables"]
-            chart_bboxes = layout["charts"]
+            if not chart_bboxes:
+                chart_bboxes = layout["charts"]
         elif self.layout_backend == "yolo":
             try:
                 from .layout_detector import LayoutDetectionError, YOLOLayoutDetector
 
                 if self._layout_model is None:
-                    self._layout_model = YOLOLayoutDetector(self.layout_model_path)
+                    self._layout_model = YOLOLayoutDetector(
+                        self.layout_model_path, layout_format=self.layout_format
+                    )
                 layout = self._layout_model.detect(page)
                 if layout["tables"]:
                     table_bboxes = layout["tables"]
@@ -259,6 +371,7 @@ class DocumentLoader:
             extraction_method=method,
             ocr_engine=engine,
             ocr_lines=spans,
+            structured_tables=remote_structured_tables,
         )
         from .financial_tables import statement_kind
 
@@ -278,7 +391,7 @@ class DocumentLoader:
             from .ocr_recovery import recover_codes
 
             recover_codes(page, content, self.tessdata, statement_hint=statement_hint)
-        if self.table_backend == "slanet_plus":
+        if self.table_backend == "slanet_plus" and not content.structured_tables:
             try:
                 from .table_structure import SLANetTableBackend
 
@@ -436,12 +549,16 @@ class Chunker:
                     )
                 )
             for index, table in enumerate(page.structured_tables):
-                # Keep row/column/span provenance explicit, without guessing financial semantics.
-                text = "\n".join(
+                from .table_facts import detect_table_unit, grid_to_markdown, table_cells_to_grid
+
+                grid = table_cells_to_grid(table.cells)
+                md_text = grid_to_markdown(grid)
+                cell_text = "\n".join(
                     f"[hàng {c.row + 1}, cột {c.col + 1}; ô gộp {c.row_span}x{c.col_span}] {c.text}"
                     for c in table.cells
                     if c.text.strip()
                 )
+                text = md_text or cell_text
                 if text:
                     chunks.append(
                         Chunk(
@@ -452,6 +569,8 @@ class Chunker:
                             text=text,
                             ticker=document.ticker,
                             year=document.year,
+                            table=grid or None,
+                            table_unit=table_unit or detect_table_unit(page.text),
                             scope=document.scope,
                             bbox=table.bbox,
                             extraction_method=page.extraction_method,

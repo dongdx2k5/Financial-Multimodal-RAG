@@ -23,12 +23,13 @@ class Settings(BaseSettings):
     ocr_fallback_to_tesseract: bool = True
     vietocr_weights: str | None = None
     ocr_detector_path: str | None = None
-    table_backend: Literal["none", "slanet_plus"] = "none"
+    table_backend: Literal["none", "slanet_plus", "colab_gpu"] = "none"
     table_model_path: str | None = None
 
     # Document Layout Analysis (separated from OCR_DETECTOR_PATH)
-    layout_backend: Literal["none", "heuristic", "yolo"] = "none"
+    layout_backend: Literal["none", "heuristic", "yolo", "colab_gpu"] = "none"
     layout_model_path: str | None = None
+    layout_format: Literal["auto", "yolov8_2class", "doclayout_yolo"] = "auto"
     chart_extraction_enabled: bool = True
 
     # Remote Google Colab T4+ GPU Inference API (local app keeps Web/SQLite DB)
@@ -37,7 +38,20 @@ class Settings(BaseSettings):
     colab_timeout: float = 120.0
     colab_ocr_enabled: bool = False
     colab_embeddings_enabled: bool = False
+    colab_table_pipeline_enabled: bool = False
+    extract_structured_table_facts: bool = False
     colab_allow_http_local: bool = True
+
+    # Knowledge Graph backend: networkx (local graph.json) | neo4j (Docker / AuraDB)
+    graph_backend: Literal["networkx", "neo4j"] = "networkx"
+    neo4j_uri: str = "bolt://127.0.0.1:7687"
+    neo4j_user: str = "neo4j"
+    neo4j_password: str | None = None
+    neo4j_database: str = "neo4j"
+
+    # Relational / FTS / Vector storage backend: sqlite | postgres
+    storage_backend: Literal["sqlite", "postgres"] = "sqlite"
+    postgres_dsn: str | None = None
 
     @property
     def index_dir(self) -> Path:

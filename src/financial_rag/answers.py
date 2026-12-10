@@ -6,7 +6,7 @@ from decimal import Decimal
 from .calculator import calculate
 from .extraction import parse_vietnamese_number
 from .financial_tables import fold, money
-from .models import AskResponse, Evidence, FinancialFact
+from .models import AskResponse, Evidence
 
 ALIASES = {
     "lnst": "loi nhuan sau thue",
@@ -194,7 +194,7 @@ def factual_answer(service, question, document_id):
         ]
     ):
         return None
-    report = service.graph.graph.nodes.get(document_id, {})
+    report = service.graph.get_report(document_id) or {}
     ratio_phrases = (ratio_spec[0],) if ratio_spec else ()
     if not supported_wording(q, matches, report.get("ticker"), ratio_phrases=ratio_phrases):
         return None
@@ -209,11 +209,7 @@ def factual_answer(service, question, document_id):
             "Hiện chỉ tính tỷ số tài chính của một kỳ; chưa tính thay đổi tỷ số giữa hai kỳ.",
             "margin_comparison_unsupported",
         )
-    all_facts = [
-        FinancialFact(id=node, **{k: v for k, v in attrs.items() if k != "kind"})
-        for node, attrs in service.graph.graph.nodes(data=True)
-        if attrs.get("kind") == "Fact" and attrs.get("document_id") == document_id
-    ]
+    all_facts = service.graph.get_facts(document_id)
     facts = [f for f in all_facts if (f.statement, f.metric_code) == intent]
     if not facts:
         return AskResponse(

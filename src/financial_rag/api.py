@@ -68,6 +68,7 @@ def run_ingestion(job_id, path, ticker, year, name):
 @app.get("/health")
 @locked
 def health() -> dict:
+    nodes, edges = service.graph.stats()
     return {
         "status": "ok",
         "answer_policy": "hybrid_colab_deterministic"
@@ -76,11 +77,12 @@ def health() -> dict:
         "llm_enabled": bool(service.settings.colab_gpu_url),
         "llm_provider": "colab_gpu" if service.settings.colab_gpu_url else None,
         "colab_configured": bool(service.settings.colab_gpu_url),
-        "storage_backend": "sqlite_fts5",
+        "storage_backend": getattr(service.store, "backend_name", "sqlite_fts5"),
+        "graph_backend": getattr(service.graph, "backend_name", "networkx"),
         "layout_backend": service.settings.layout_backend,
         "chunks": len(service.retriever.chunks),
-        "nodes": service.graph.graph.number_of_nodes(),
-        "edges": service.graph.graph.number_of_edges(),
+        "nodes": nodes,
+        "edges": edges,
     }
 
 
@@ -147,10 +149,7 @@ def recent_jobs():
 
 @app.post("/ask", response_model=AskResponse)
 def ask(request: AskRequest) -> AskResponse:
-    if (
-        request.document_id
-        and service.graph.graph.nodes.get(request.document_id, {}).get("kind") != "Report"
-    ):
+    if request.document_id and service.graph.get_report(request.document_id) is None:
         raise HTTPException(404, "Không tìm thấy báo cáo")
     return service.ask(request.question, request.top_k, request.document_id, request.use_llm)
 
@@ -173,17 +172,7 @@ def styles_asset():
 @app.get("/documents")
 @locked
 def documents():
-    return [
-        {
-            "id": node,
-            "name": attrs.get("name") or Path(attrs["source"]).name,
-            "ticker": attrs.get("ticker"),
-            "year": attrs.get("year"),
-            "scope": attrs.get("scope", "unknown"),
-        }
-        for node, attrs in service.graph.graph.nodes(data=True)
-        if attrs.get("kind") == "Report"
-    ]
+    return service.graph.list_reports()
 
 
 @app.delete("/documents/{document_id}")
@@ -196,22 +185,31 @@ def delete_document(document_id: str):
 @app.get("/documents/{document_id}/analysis")
 @locked
 def report_analysis(document_id: str):
-    if service.graph.graph.nodes.get(document_id, {}).get("kind") != "Report":
+    if service.graph.get_report(document_id) is None:
         raise HTTPException(404, "Không tìm thấy báo cáo")
     path = service.settings.data_dir / "processed" / "reports" / f"{document_id}.json"
     metadata = json.loads(path.read_text(encoding="utf-8")) if path.exists() else (
         service.store.get_document_metadata(document_id) or {}
     )
-    facts = [
-        {"id": node, **attrs}
-        for node, attrs in service.graph.graph.nodes(data=True)
-        if attrs.get("kind") == "Fact" and attrs.get("document_id") == document_id
-    ]
+    facts = service.graph.get_fact_dicts(document_id)
     return {
         "metadata": metadata,
         "facts": facts,
         "summary": summarize(facts, metadata.get("checks", [])),
     }
+
+
+@app.get("/documents/{document_id}/tables")
+@locked
+def report_tables(document_id: str):
+    if service.graph.get_report(document_id) is None and not service.store.get_document_metadata(
+        document_id
+    ):
+        raise HTTPException(404, "Không tìm thấy báo cáo")
+    tables_path = service.settings.data_dir / "processed" / "tables" / f"{document_id}.json"
+    if not tables_path.exists():
+        return {"document_id": document_id, "tables": []}
+    return json.loads(tables_path.read_text(encoding="utf-8"))
 
 
 @app.patch("/facts/{fact_id}")
@@ -269,55 +267,24 @@ def export_report(document_id: str):
 @app.get("/documents/{document_id}/graph")
 def report_graph(document_id: str, limit: int = 250):
     with service.lock:
-        graph = service.graph.graph
-        if graph.nodes.get(document_id, {}).get("kind") != "Report":
+        result = service.graph.export_document(document_id, limit=limit)
+        if result is None:
             raise HTTPException(404, "Không tìm thấy báo cáo")
-        owned = [
-            node
-            for node, attrs in graph.nodes(data=True)
-            if attrs.get("document_id") == document_id
-            or node == document_id
-            or (attrs.get("kind") in {"Fact", "Chunk"} and graph.has_edge(document_id, node))
-        ]
-        related = set(owned)
-        for node in owned:
-            for neighbor in list(graph.successors(node)) + list(graph.predecessors(node)):
-                if graph.nodes[neighbor].get("kind") in {"Metric", "Company", "Period"}:
-                    related.add(neighbor)
-        ordered = sorted(
-            related, key=lambda node: (node != document_id, graph.nodes[node].get("kind", ""), node)
-        )
-        selected = set(ordered[: min(max(limit, 1), 1000)])
-        nodes = [
-            {"id": node, **{k: v for k, v in graph.nodes[node].items() if k != "source"}}
-            for node in ordered
-            if node in selected
-        ]
-        edges = [
-            {"source": a, "target": b, **attrs}
-            for a, b, attrs in graph.edges(data=True)
-            if a in selected and b in selected
-        ]
-        return {
-            "nodes": nodes,
-            "edges": edges,
-            "total_nodes": len(related),
-            "truncated": len(selected) < len(related),
-        }
+        return result
 
 
 @app.get("/documents/{document_id}/pages/{page_number}")
 @locked
 def source_page(document_id: str, page_number: int, chunk_id: str | None = None):
-    attrs = service.graph.graph.nodes.get(document_id, {})
-    if attrs.get("kind") != "Report" or Path(attrs["source"]).suffix.lower() != ".pdf":
+    attrs = service.graph.get_report(document_id)
+    if not attrs or Path(attrs["source"]).suffix.lower() != ".pdf":
         raise HTTPException(404, "Không có trang PDF")
     with pymupdf.open(attrs["source"]) as pdf:
         if not 1 <= page_number <= len(pdf):
             raise HTTPException(404, "Số trang không hợp lệ")
         page = pdf[page_number - 1]
         if chunk_id:
-            chunk = service.graph.graph.nodes.get(chunk_id, {})
+            chunk = service.graph.get_chunk(chunk_id) or {}
             if chunk.get("document_id") != document_id or chunk.get("page") != page_number:
                 raise HTTPException(400, "Bằng chứng không thuộc trang này")
             if chunk.get("bbox"):
@@ -330,8 +297,8 @@ def source_page(document_id: str, page_number: int, chunk_id: str | None = None)
 @app.get("/documents/{document_id}/file")
 @locked
 def document_file(document_id: str):
-    attrs = service.graph.graph.nodes.get(document_id, {})
-    if attrs.get("kind") != "Report" or not Path(attrs["source"]).is_file():
+    attrs = service.graph.get_report(document_id)
+    if not attrs or not Path(attrs["source"]).is_file():
         raise HTTPException(404, "Không tìm thấy tài liệu")
     return FileResponse(
         attrs["source"],
@@ -342,15 +309,13 @@ def document_file(document_id: str):
 @app.post("/calculate")
 @locked
 def calculation(request: CalculationRequest):
-    from .models import FinancialFact
-
     try:
         facts = []
         for key in (request.left_fact_id, request.right_fact_id):
-            attrs = service.graph.graph.nodes.get(key, {})
-            if attrs.get("kind") != "Fact":
+            fact = service.graph.get_fact(key)
+            if fact is None:
                 raise ValueError("Fact không tồn tại")
-            facts.append(FinancialFact(id=key, **{k: v for k, v in attrs.items() if k != "kind"}))
+            facts.append(fact)
         return calculate(request.operation, *facts)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc

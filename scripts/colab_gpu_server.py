@@ -26,7 +26,15 @@ VLM_MODEL_ID = os.environ.get("COLAB_VLM_MODEL", "Qwen/Qwen2.5-VL-3B-Instruct")
 EMBED_MODEL_ID = os.environ.get("COLAB_EMBED_MODEL", "BAAI/bge-m3")
 USE_4BIT = os.environ.get("COLAB_4BIT", "true").lower() in {"1", "true", "yes"}
 
-_STATE: dict[str, Any] = {"vlm": None, "processor": None, "embedder": None, "ocr": None}
+_STATE: dict[str, Any] = {
+    "vlm": None,
+    "processor": None,
+    "embedder": None,
+    "ocr": None,
+    "doclayout": None,
+    "slanet": None,
+    "vietocr": None,
+}
 
 
 def verify_auth(authorization: str | None = Header(default=None)):
@@ -125,6 +133,107 @@ def _run_vlm(messages: list[dict[str, Any]], *, images=None, max_new_tokens: int
     return processor.decode(trimmed, skip_special_tokens=True).strip()
 
 
+def _get_doclayout():
+    if _STATE["doclayout"] is not None:
+        return _STATE["doclayout"]
+    from doclayout_yolo import YOLOv10
+    from huggingface_hub import hf_hub_download
+
+    repo_id = os.environ.get("COLAB_DOCLAYOUT_REPO", "juliozhao/DocLayout-YOLO-DocStructBench")
+    filename = os.environ.get(
+        "COLAB_DOCLAYOUT_FILE", "doclayout_yolo_docstructbench_imgsz1024.pt"
+    )
+    weights = hf_hub_download(repo_id=repo_id, filename=filename)
+    model = YOLOv10(weights)
+    _STATE["doclayout"] = model
+    return model
+
+
+def _get_slanet():
+    if _STATE["slanet"] is not None:
+        return _STATE["slanet"]
+    from rapid_table import ModelType, RapidTable, RapidTableInput
+
+    engine = RapidTable(RapidTableInput(model_type=ModelType.SLANETPLUS, use_ocr=False))
+    _STATE["slanet"] = engine
+    return engine
+
+
+def _get_vietocr():
+    if _STATE["vietocr"] is not None:
+        return _STATE["vietocr"]
+    from vietocr.tool.config import Cfg
+    from vietocr.tool.predictor import Predictor
+
+    arch = os.environ.get("COLAB_VIETOCR_ARCH", "vgg_transformer")
+    cfg = Cfg.load_config_from_name(arch)
+    cfg["device"] = "cuda:0" if _gpu_info().get("available") else "cpu"
+    cfg["cnn"]["pretrained"] = False
+    cfg["predictor"]["beamsearch"] = False
+    predictor = Predictor(cfg)
+    _STATE["vietocr"] = predictor
+    return predictor
+
+
+def _box_xyxy(raw_box: Any) -> list[float]:
+    import numpy as np
+
+    arr = np.asarray(raw_box, dtype=float)
+    if arr.ndim == 2 and arr.shape[1] == 2:
+        return [
+            float(arr[:, 0].min()),
+            float(arr[:, 1].min()),
+            float(arr[:, 0].max()),
+            float(arr[:, 1].max()),
+        ]
+    flat = arr.ravel().tolist()
+    if len(flat) == 8:
+        xs = flat[0::2]
+        ys = flat[1::2]
+        return [float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))]
+    return [float(flat[0]), float(flat[1]), float(flat[2]), float(flat[3])]
+
+
+def _run_rapidocr_lines(image) -> list[dict[str, Any]]:
+    import numpy as np
+
+    if _STATE["ocr"] is None:
+        from rapidocr import RapidOCR
+
+        _STATE["ocr"] = RapidOCR()
+    result = _STATE["ocr"](np.asarray(image)[:, :, ::-1])
+    lines: list[dict[str, Any]] = []
+    if isinstance(result, tuple):
+        raw_items = result[0] if result[0] is not None else []
+        for item in raw_items:
+            if len(item) >= 3:
+                lines.append(
+                    {
+                        "text": str(item[1]),
+                        "bbox": np.asarray(item[0], dtype=float).tolist(),
+                        "confidence": float(item[2]) if item[2] is not None else None,
+                    }
+                )
+        return lines
+    boxes = getattr(result, "boxes", None)
+    txts = getattr(result, "txts", None)
+    scores = getattr(result, "scores", None)
+    for box, txt, score in zip(
+        [] if boxes is None else list(boxes),
+        [] if txts is None else list(txts),
+        [] if scores is None else list(scores),
+        strict=False,
+    ):
+        lines.append(
+            {
+                "text": str(txt),
+                "bbox": np.asarray(box, dtype=float).tolist(),
+                "confidence": float(score) if score is not None else None,
+            }
+        )
+    return lines
+
+
 @app.get("/health", dependencies=[Depends(verify_auth)])
 def health() -> dict[str, Any]:
     gpu = _gpu_info()
@@ -136,6 +245,9 @@ def health() -> dict[str, Any]:
             "embed": EMBED_MODEL_ID,
             "vlm_loaded": _STATE["vlm"] is not None,
             "embedder_loaded": _STATE["embedder"] is not None,
+            "doclayout_loaded": _STATE["doclayout"] is not None,
+            "slanet_loaded": _STATE["slanet"] is not None,
+            "vietocr_loaded": _STATE["vietocr"] is not None,
         },
         "message": f"Colab GPU Worker sẵn sàng ({gpu.get('name', 'CPU')}).",
     }
@@ -234,25 +346,166 @@ def embed(req: EmbedRequest) -> dict[str, Any]:
 
 @app.post("/v1/ocr", dependencies=[Depends(verify_auth)])
 def remote_ocr(req: ImageRequest) -> dict[str, Any]:
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(base64.b64decode(req.image_base64))).convert("RGB")
+    return {"lines": _run_rapidocr_lines(image), "warnings": []}
+
+
+def _overlap_ratio(inner: list[float], outer: list[float]) -> float:
+    ix0 = max(inner[0], outer[0])
+    iy0 = max(inner[1], outer[1])
+    ix1 = min(inner[2], outer[2])
+    iy1 = min(inner[3], outer[3])
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    area = (inner[2] - inner[0]) * (inner[3] - inner[1])
+    if area <= 0:
+        return 0.0
+    return ((ix1 - ix0) * (iy1 - iy0)) / area
+
+
+@app.post("/v1/page/parse", dependencies=[Depends(verify_auth)])
+def parse_page(req: ImageRequest) -> dict[str, Any]:
     import numpy as np
     from PIL import Image
 
     image = Image.open(io.BytesIO(base64.b64decode(req.image_base64))).convert("RGB")
-    if _STATE["ocr"] is None:
-        from rapidocr import RapidOCR
+    warnings: list[str] = []
+    table_boxes: list[list[float]] = []
+    chart_boxes: list[list[float]] = []
 
-        _STATE["ocr"] = RapidOCR()
-    result = _STATE["ocr"](np.asarray(image)[:, :, ::-1])
-    lines = []
-    boxes = getattr(result, "boxes", None) or []
-    txts = getattr(result, "txts", None) or []
-    scores = getattr(result, "scores", None) or []
-    for box, txt, score in zip(boxes, txts, scores, strict=False):
+    try:
+        doclayout = _get_doclayout()
+        device = "cuda:0" if _gpu_info().get("available") else "cpu"
+        det_res = doclayout.predict(
+            np.asarray(image)[:, :, ::-1],
+            imgsz=1024,
+            conf=0.25,
+            device=device,
+            verbose=False,
+        )[0]
+        names = getattr(det_res, "names", {}) or {}
+        if det_res.boxes is not None and len(det_res.boxes) > 0:
+            xyxy = det_res.boxes.xyxy.cpu().numpy()
+            clss = det_res.boxes.cls.cpu().numpy().astype(int)
+            for box, cls_id in zip(xyxy, clss, strict=False):
+                label = str(names.get(int(cls_id), "")).lower()
+                coords = [float(box[0]), float(box[1]), float(box[2]), float(box[3])]
+                if label == "table" or int(cls_id) == 5:
+                    table_boxes.append(coords)
+                elif label == "figure" or int(cls_id) == 3:
+                    chart_boxes.append(coords)
+    except (ImportError, RuntimeError, ValueError, OSError, AttributeError, IndexError, TypeError) as exc:
+        warnings.append(f"DocLayout-YOLO chưa khả dụng: {exc}")
+
+    raw_lines = _run_rapidocr_lines(image)
+    lines: list[dict[str, Any]] = []
+    for item in raw_lines:
+        xyxy = _box_xyxy(item["bbox"])
         lines.append(
             {
-                "text": str(txt),
-                "bbox": np.asarray(box, dtype=float).tolist(),
-                "confidence": float(score) if score is not None else None,
+                "text": item["text"],
+                "bbox": xyxy,
+                "confidence": item.get("confidence"),
             }
         )
-    return {"lines": lines, "warnings": []}
+
+    used_vietocr = False
+    if lines:
+        try:
+            predictor = _get_vietocr()
+            for item in lines:
+                x0, y0, x1, y1 = item["bbox"]
+                if x1 - x0 < 4 or y1 - y0 < 4:
+                    continue
+                crop = image.crop((max(0, int(x0) - 2), max(0, int(y0) - 2), int(x1) + 2, int(y1) + 2))
+                pred = str(predictor.predict(crop) or "").strip()
+                if pred:
+                    item["text"] = pred
+            used_vietocr = True
+        except (ImportError, RuntimeError, ValueError, OSError, AttributeError, TypeError) as exc:
+            warnings.append(f"VietOCR GPU fallback sang RapidOCR: {exc}")
+
+    structured_tables: list[dict[str, Any]] = []
+    if table_boxes:
+        try:
+            slanet = _get_slanet()
+            for tbox in table_boxes[:20]:
+                tx0 = max(0, int(tbox[0]))
+                ty0 = max(0, int(tbox[1]))
+                tx1 = min(image.width, int(tbox[2]))
+                ty1 = min(image.height, int(tbox[3]))
+                if tx1 - tx0 < 20 or ty1 - ty0 < 20:
+                    continue
+                crop = image.crop((tx0, ty0, tx1, ty1))
+                pred = slanet(np.asarray(crop)[:, :, ::-1].copy())
+                raw_cells = getattr(pred, "cell_bboxes", None)
+                raw_logic = getattr(pred, "logic_points", None)
+                if not raw_cells or not raw_logic:
+                    continue
+                cell_boxes = raw_cells[0]
+                logic_pts = raw_logic[0]
+                if len(cell_boxes) != len(logic_pts) or not len(cell_boxes):
+                    continue
+                cells: list[dict[str, Any]] = []
+                for cb, lp in zip(cell_boxes, logic_pts, strict=False):
+                    r0, r1, c0, c1 = map(int, lp)
+                    if r1 < r0 or c1 < c0:
+                        continue
+                    cbox = _box_xyxy(cb)
+                    cells.append(
+                        {
+                            "row": r0,
+                            "col": c0,
+                            "row_span": r1 - r0 + 1,
+                            "col_span": c1 - c0 + 1,
+                            "bbox": [
+                                float(cbox[0] + tx0),
+                                float(cbox[1] + ty0),
+                                float(cbox[2] + tx0),
+                                float(cbox[3] + ty0),
+                            ],
+                            "text": "",
+                            "confidence": None,
+                        }
+                    )
+                inside = [ln for ln in lines if _overlap_ratio(ln["bbox"], tbox) >= 0.6]
+                assigned: list[list[dict[str, Any]]] = [[] for _ in cells]
+                for ln in inside:
+                    matches = sorted(
+                        ((_overlap_ratio(ln["bbox"], c["bbox"]), i) for i, c in enumerate(cells)),
+                        reverse=True,
+                    )
+                    if not matches or matches[0][0] < 0.60:
+                        continue
+                    if len(matches) > 1 and matches[1][0] >= 0.20:
+                        continue
+                    assigned[matches[0][1]].append(ln)
+                for c_obj, parts in zip(cells, assigned, strict=True):
+                    parts.sort(key=lambda item: (round(item["bbox"][1] / 3), item["bbox"][0]))
+                    c_obj["text"] = " ".join(p["text"] for p in parts)
+                    confs = [p["confidence"] for p in parts if p["confidence"] is not None]
+                    c_obj["confidence"] = min(confs) if len(confs) == len(parts) and confs else None
+                structured_tables.append(
+                    {
+                        "bbox": tbox,
+                        "cells": cells,
+                        "engine": "slanet_plus",
+                        "region_source": "doclayout_yolo",
+                        "warnings": [],
+                    }
+                )
+        except (ImportError, RuntimeError, ValueError, OSError, AttributeError, IndexError, TypeError) as exc:
+            warnings.append(f"SLANet_plus thất bại trên Colab: {exc}")
+
+    return {
+        "width": image.width,
+        "height": image.height,
+        "lines": lines,
+        "tables": table_boxes,
+        "charts": chart_boxes,
+        "structured_tables": structured_tables,
+        "ocr_engine": "vietocr+rapidocr" if used_vietocr else "rapidocr",
+        "warnings": warnings,
+    }

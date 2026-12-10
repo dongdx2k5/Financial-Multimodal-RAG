@@ -203,6 +203,14 @@ def ocr_page_remote(settings, png_bytes: bytes, *, dpi: int = 200) -> dict[str, 
     )
 
 
+def parse_page_remote(settings, png_bytes: bytes, *, dpi: int = 200) -> dict[str, Any]:
+    return _post_json(
+        settings,
+        "/v1/page/parse",
+        {"image_base64": base64.b64encode(png_bytes).decode("ascii"), "dpi": dpi},
+    )
+
+
 def parse_chart_remote(settings, png_bytes: bytes, *, title: str = "") -> dict[str, Any]:
     return _post_json(
         settings,

@@ -107,48 +107,50 @@ class HybridRetriever:
                     scores[pos] += 0.25 / (rank_idx + 1)
 
         # Blend Colab GPU dense embeddings similarity when configured and indexed.
+        has_vector_store = self.store is not None and hasattr(self.store, "search_embeddings")
         if (
             self.colab_settings
             and getattr(self.colab_settings, "colab_embeddings_enabled", False)
             and getattr(self.colab_settings, "colab_gpu_url", None)
-            and self.embeddings
+            and (self.embeddings or has_vector_store)
         ):
             try:
                 from .colab_client import ColabGPUError, embed_texts
 
                 q_vecs = embed_texts(self.colab_settings, [query])
                 if q_vecs:
-                    q_vec = np.asarray(q_vecs[0], dtype=np.float32)
-                    q_norm = float(np.linalg.norm(q_vec))
-                    if q_norm > 0:
-                        for idx, chunk in enumerate(self.chunks):
-                            c_vec = self.embeddings.get(chunk.id)
-                            if c_vec is not None and c_vec.shape == q_vec.shape:
-                                c_norm = float(np.linalg.norm(c_vec))
-                                if c_norm > 0:
-                                    cos = float(np.dot(q_vec, c_vec) / (q_norm * c_norm))
-                                    if cos > 0:
-                                        scores[idx] += 0.40 * cos
+                    if has_vector_store:
+                        vec_hits = self.store.search_embeddings(
+                            q_vecs[0], document_id=document_id, limit=max(top_k * 3, 15)
+                        )
+                        for hit in vec_hits:
+                            pos = positions.get(hit["chunk_id"])
+                            if pos is not None and hit["score"] > 0:
+                                scores[pos] += 0.40 * float(hit["score"])
+                    else:
+                        q_vec = np.asarray(q_vecs[0], dtype=np.float32)
+                        q_norm = float(np.linalg.norm(q_vec))
+                        if q_norm > 0:
+                            for idx, chunk in enumerate(self.chunks):
+                                c_vec = self.embeddings.get(chunk.id)
+                                if c_vec is not None and c_vec.shape == q_vec.shape:
+                                    c_norm = float(np.linalg.norm(c_vec))
+                                    if c_norm > 0:
+                                        cos = float(np.dot(q_vec, c_vec) / (q_norm * c_norm))
+                                        if cos > 0:
+                                            scores[idx] += 0.40 * cos
             except ColabGPUError:
                 pass
 
         policy_query = any(term in expanded for term in ["ghi nhan", "chinh sach", "dieu kien"])
         # Traverse matching Metric <- MEASURES - Fact -> SUPPORTED_BY -> Chunk edges.
-        graph = self.graph.graph
-        query_words = set(fold(expanded).split())
-        for node, attrs in graph.nodes(data=True):
-            if policy_query:
-                break  # Policies need explanatory text, not metric-node boosts.
-            if attrs.get("kind") != "Metric":
-                continue
-            words = set(fold(attrs["name"]).split())
-            match = len(words & query_words) / max(len(words), 1)
-            if match < 0.6:
-                continue
-            for fact in graph.predecessors(node):
-                for target in graph.successors(fact):
-                    if target in positions:
-                        scores[positions[target]] += 0.35 * match
+        if not policy_query:
+            query_words = set(fold(expanded).split())
+            for target, boost in self.graph.metric_boost_chunks(
+                query_words, document_id=document_id
+            ).items():
+                if target in positions:
+                    scores[positions[target]] += boost
         if document_id:
             for i, chunk in enumerate(self.chunks):
                 if chunk.document_id != document_id:
