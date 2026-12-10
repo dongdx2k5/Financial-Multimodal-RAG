@@ -115,7 +115,18 @@
   async function refreshHealth() {
     try {
       const h = await request('/health');
-      el('engine').textContent = `SQLite FTS5 · ${h.chunks} chunk · ${h.nodes} node`;
+      const storageLabels = {
+        postgres_pgvector: 'PostgreSQL',
+        sqlite_fts5: 'SQLite FTS5',
+      };
+      const graphLabels = {
+        neo4j: 'Neo4j',
+        networkx: 'NetworkX',
+      };
+      const storageLabel = storageLabels[h.storage_backend] || h.storage_backend || 'SQLite FTS5';
+      const graphLabel = graphLabels[h.graph_backend] || h.graph_backend;
+      const engineLabel = graphLabel ? `${storageLabel} + ${graphLabel}` : storageLabel;
+      el('engine').textContent = `${engineLabel} · ${h.chunks} chunk · ${h.nodes} node`;
       el('engine').className = 'pill ok';
     } catch (e) {
       el('engine').textContent = e.message;
