@@ -410,9 +410,13 @@ def test_colab_server_resolve_vietocr_weights_cache_gdown_and_ssl_fallback(tmp_p
     assert server._resolve_vietocr_weights("vgg_transformer") == str(cached)
     cached.unlink()
 
-    # 3. When gdown fails and vocr.vn has expired SSL, retries with unverified SSL context.
+    # 3. When gdown fails (including custom FileURLRetrievalError) and vocr.vn has expired SSL,
+    # falls back to vocr.vn and retries with unverified SSL context.
+    class FakeFileURLRetrievalError(Exception):
+        pass
+
     def fail_gdown(id, output, quiet=True):
-        raise RuntimeError("gdown unavailable")
+        raise FakeFileURLRetrievalError("Cannot retrieve the public link of the file")
 
     fake_gdown.download = fail_gdown
     ssl_attempts: list[object | None] = []
