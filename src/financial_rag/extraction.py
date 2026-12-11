@@ -1,7 +1,35 @@
 import hashlib
 import re
+import unicodedata
 
 from .models import Chunk, FinancialFact
+
+_NOISE_METRIC_PHRASES = (
+    "digitally signed",
+    "signed by",
+    "ky boi",
+    "ngay ky",
+    "chu ky so",
+    "signature",
+    "ban hanh kem theo",
+    "thong tu so",
+    "mau so b",
+    "dia chi",
+    "so dien thoai",
+)
+
+
+def is_noise_metric(metric: str) -> bool:
+    """Return True if a candidate metric name is non-financial noise (e.g., digital signature)."""
+    cleaned = re.sub(r"\s+", " ", metric or "").strip()
+    if not cleaned or len(cleaned) > 120 or not any(ch.isalpha() for ch in cleaned):
+        return True
+    folded = "".join(
+        c
+        for c in unicodedata.normalize("NFD", cleaned.lower().replace("đ", "d"))
+        if unicodedata.category(c) != "Mn"
+    )
+    return any(phrase in folded for phrase in _NOISE_METRIC_PHRASES)
 
 NUMBER = r"[-+]?(?:\d{1,3}(?:[.\s]\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)"
 FACT_PATTERN = re.compile(
@@ -116,6 +144,8 @@ class FinancialFactExtractor:
         facts: list[FinancialFact] = []
         for match in FACT_PATTERN.finditer(chunk.text):
             metric = normalize_metric(match.group("metric"))
+            if is_noise_metric(metric):
+                continue
             raw_value = match.group("value")
             try:
                 value = parse_vietnamese_number(raw_value)
@@ -166,7 +196,7 @@ class FinancialFactExtractor:
             if row_index <= header_index:
                 continue
             metric = (row[0] or "").strip() if row else ""
-            if not metric or YEAR_PATTERN.search(metric):
+            if not metric or YEAR_PATTERN.search(metric) or is_noise_metric(metric):
                 continue
             for col, year in headers.items():
                 if col == 0 or col >= len(row):

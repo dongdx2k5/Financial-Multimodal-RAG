@@ -170,3 +170,51 @@ def test_policy_question_routes_to_narrative():
     assert (
         factual_answer(fake_service(), "Tóm tắt chính sách ghi nhận tổng tài sản", "report") is None
     )
+
+
+def test_multi_metric_lookup_and_time_phrase():
+    graph = nx.MultiDiGraph()
+    chunks = []
+    for code, metric, value in [("280", "Tổng tài sản", 2700), ("400", "Vốn chủ sở hữu", 1850)]:
+        chunk = Chunk(
+            id=f"c-{code}",
+            document_id="report",
+            source="report.pdf",
+            page=10 if code == "280" else 11,
+            text=f"{metric}: 2026-06-30: {value} VND",
+            financial_rows=[{"value": value}],
+        )
+        fact = FinancialFact(
+            id=f"f-{code}",
+            metric=metric,
+            value=value,
+            raw_value=str(value),
+            unit="VND",
+            period=2026,
+            chunk_id=chunk.id,
+            source="report.pdf",
+            page=chunk.page,
+            confidence=0.8,
+            document_id="report",
+            period_label="2026-06-30",
+            period_kind="instant",
+            scope="consolidated",
+            metric_code=code,
+            statement="balance",
+        )
+        graph.add_node(fact.id, kind="Fact", **fact.model_dump(exclude={"id"}))
+        chunks.append(chunk)
+    svc = SimpleNamespace(graph=_wrap_graph(graph), retriever=SimpleNamespace(chunks=chunks))
+
+    single = factual_answer(svc, "Tổng tài sản tại thời điểm cuối kỳ 2026 là bao nhiêu?", "report")
+    assert single is not None and single.mode == "structured" and "2.700 VND" in single.answer
+
+    multi = factual_answer(
+        svc,
+        "Tổng tài sản và Vốn chủ sở hữu tại thời điểm cuối kỳ 2026 là bao nhiêu?",
+        "report",
+    )
+    assert multi is not None and multi.mode == "structured"
+    assert "2.700 VND" in multi.answer and "[1]" in multi.answer
+    assert "1.850 VND" in multi.answer and "[2]" in multi.answer
+    assert len(multi.evidence) == 2

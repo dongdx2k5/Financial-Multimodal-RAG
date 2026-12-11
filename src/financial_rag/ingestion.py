@@ -4,6 +4,7 @@ import re
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pymupdf
 from bs4 import BeautifulSoup
@@ -179,45 +180,89 @@ class DocumentLoader:
         return "ocr", ocr_page_remote(colab_settings, img_bytes, dpi=dpi), extra_warnings
 
     @staticmethod
-    def _decode_colab_ocr_spans(page, payload: dict, scale: float, origin: tuple[int, int]) -> list[OCRSpan]:
+    def _safe_pixel_box_to_pdf(
+        raw_box: Any, page, scale: float, origin: tuple[int, int]
+    ) -> list[float] | None:
         from .ocr_backends import pixel_box_to_pdf
 
+        try:
+            return pixel_box_to_pdf(raw_box, page, scale, origin)
+        except ValueError:
+            return None
+
+    @classmethod
+    def _decode_colab_ocr_spans(
+        cls,
+        page,
+        payload: dict,
+        scale: float,
+        origin: tuple[int, int],
+        warnings: list[str] | None = None,
+    ) -> list[OCRSpan]:
         spans = []
+        skipped = 0
         for item in payload.get("lines", []):
             text = str(item.get("text") or "").strip()
             raw_box = item.get("bbox")
             if not text or not raw_box:
                 continue
-            pdf_box = pixel_box_to_pdf(raw_box, page, scale, origin)
+            pdf_box = cls._safe_pixel_box_to_pdf(raw_box, page, scale, origin)
+            if pdf_box is None:
+                skipped += 1
+                continue
             conf = item.get("confidence")
             spans.append(
                 OCRSpan(text=text, bbox=pdf_box, confidence=float(conf) if conf is not None else None)
             )
+        if skipped > 0 and warnings is not None:
+            warnings.append(f"Bỏ qua {skipped} vùng chữ OCR có tọa độ ngoài trang hoặc không hợp lệ.")
         return spans
 
     @classmethod
     def _decode_colab_page_payload(
         cls, page, payload: dict, scale: float, origin: tuple[int, int]
     ) -> tuple[list[OCRSpan], list[list[float]], list[list[float]], list[StructuredTable], list[str]]:
-        from .ocr_backends import pixel_box_to_pdf
+        extra_warnings: list[str] = list(payload.get("warnings", []))
+        spans = cls._decode_colab_ocr_spans(page, payload, scale, origin, extra_warnings)
+        skipped_regions = 0
 
-        spans = cls._decode_colab_ocr_spans(page, payload, scale, origin)
-        table_bboxes = [
-            pixel_box_to_pdf(box, page, scale, origin) for box in payload.get("tables", []) if box
-        ]
-        chart_bboxes = [
-            pixel_box_to_pdf(box, page, scale, origin) for box in payload.get("charts", []) if box
-        ]
+        table_bboxes = []
+        for box in payload.get("tables", []):
+            if not box:
+                continue
+            pdf_box = cls._safe_pixel_box_to_pdf(box, page, scale, origin)
+            if pdf_box is None:
+                skipped_regions += 1
+                continue
+            table_bboxes.append(pdf_box)
+
+        chart_bboxes = []
+        for box in payload.get("charts", []):
+            if not box:
+                continue
+            pdf_box = cls._safe_pixel_box_to_pdf(box, page, scale, origin)
+            if pdf_box is None:
+                skipped_regions += 1
+                continue
+            chart_bboxes.append(pdf_box)
+
         structured_tables = []
         for tbl in payload.get("structured_tables", []):
             raw_tbl_box = tbl.get("bbox")
             if not raw_tbl_box:
                 continue
-            tbl_box = pixel_box_to_pdf(raw_tbl_box, page, scale, origin)
+            tbl_box = cls._safe_pixel_box_to_pdf(raw_tbl_box, page, scale, origin)
+            if tbl_box is None:
+                skipped_regions += 1
+                continue
             mapped_cells = []
             for cell in tbl.get("cells", []):
                 raw_cell_box = cell.get("bbox")
                 if not raw_cell_box:
+                    continue
+                cell_box = cls._safe_pixel_box_to_pdf(raw_cell_box, page, scale, origin)
+                if cell_box is None:
+                    skipped_regions += 1
                     continue
                 mapped_cells.append(
                     {
@@ -226,7 +271,7 @@ class DocumentLoader:
                         "row_span": int(cell.get("row_span", 1)),
                         "col_span": int(cell.get("col_span", 1)),
                         "text": str(cell.get("text") or ""),
-                        "bbox": pixel_box_to_pdf(raw_cell_box, page, scale, origin),
+                        "bbox": cell_box,
                         "confidence": cell.get("confidence"),
                     }
                 )
@@ -241,7 +286,11 @@ class DocumentLoader:
                     }
                 )
             )
-        return spans, table_bboxes, chart_bboxes, structured_tables, payload.get("warnings", [])
+        if skipped_regions > 0:
+            extra_warnings.append(
+                f"Bỏ qua {skipped_regions} vùng bảng/biểu đồ/ô có tọa độ ngoài trang hoặc không hợp lệ."
+            )
+        return spans, table_bboxes, chart_bboxes, structured_tables, extra_warnings
 
     def _colab_gpu_ocr(self, page, dpi: int = 200):
         from .colab_client import ocr_page_remote
@@ -250,8 +299,9 @@ class DocumentLoader:
             raise RuntimeError("Thiếu cấu hình Colab GPU API.")
         img_bytes, scale, origin = self._render_colab_bytes(page, dpi=dpi)
         payload = ocr_page_remote(self.colab_settings, img_bytes, dpi=dpi)
-        spans = self._decode_colab_ocr_spans(page, payload, scale, origin)
-        return spans, payload.get("warnings", [])
+        warnings: list[str] = list(payload.get("warnings", []))
+        spans = self._decode_colab_ocr_spans(page, payload, scale, origin, warnings)
+        return spans, warnings
 
     def _colab_page_parse(self, page, dpi: int = 200):
         from .colab_client import parse_page_remote
@@ -318,8 +368,10 @@ class DocumentLoader:
                                 remote_warnings,
                             ) = self._decode_colab_page_payload(page, payload_or_exc, scale, origin)
                         else:
-                            spans = self._decode_colab_ocr_spans(page, payload_or_exc, scale, origin)
-                            remote_warnings = payload_or_exc.get("warnings", [])
+                            remote_warnings = list(payload_or_exc.get("warnings", []))
+                            spans = self._decode_colab_ocr_spans(
+                                page, payload_or_exc, scale, origin, remote_warnings
+                            )
                     elif use_colab_page_pipeline:
                         from .colab_client import ColabGPUError
 

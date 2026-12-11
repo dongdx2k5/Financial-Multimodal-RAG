@@ -132,9 +132,16 @@ def probe(settings) -> dict[str, Any]:
         return {**result, "message": f"Không kết nối được Colab GPU API: {exc}"}
 
 
+def _extract_citations(text: str) -> list[int]:
+    citations: list[int] = []
+    for group in re.findall(r"\[(\d+(?:\s*,\s*\d+)*)\]", text):
+        citations.extend(int(part.strip()) for part in group.split(","))
+    return citations
+
+
 def validate_output(output: str, evidence: list, question: str = "") -> str | None:
     """Conservative lexical guard ensuring all numbers and citations match evidence."""
-    citations = [int(n) for n in re.findall(r"\[(\d+)\]", output)]
+    citations = _extract_citations(output)
     if not output.strip() or not citations or any(n < 1 or n > len(evidence) for n in citations):
         return "Phản hồi Colab thiếu trích dẫn hợp lệ; đang trả bằng chứng gốc."
     from .financial_tables import fold
@@ -160,8 +167,8 @@ def validate_output(output: str, evidence: list, question: str = "") -> str | No
     for paragraph in output.splitlines():
         if not paragraph.strip():
             continue
-        refs = [int(n) for n in re.findall(r"\[(\d+)\]", paragraph)]
-        prose = re.sub(r"\[\d+\]", "", paragraph)
+        refs = _extract_citations(paragraph)
+        prose = re.sub(r"\[\d+(?:\s*,\s*\d+)*\]", "", paragraph)
         prose = re.sub(r"^\s*\d+[.)]\s+", "", prose)
         values = re.findall(r"(?<!\w)\d+(?:[.,]\d+)*(?!\w)", prose)
         if values:

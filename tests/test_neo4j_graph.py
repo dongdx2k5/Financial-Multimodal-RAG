@@ -64,6 +64,17 @@ class _FakeTx:
             ]
             return _FakeResult()
 
+        if "COUNT { (o)--() } = 0" in q:
+            connected = {s for s, _, _ in self.driver.edges} | {t for _, t, _ in self.driver.edges}
+            orphans = [
+                nid
+                for nid, props in list(self.driver.nodes.items())
+                if props.get("kind") in {"Company", "Period", "Metric"} and nid not in connected
+            ]
+            for nid in orphans:
+                self.driver.nodes.pop(nid, None)
+            return _FakeResult([{"cnt": len(orphans)}])
+
         if q.startswith("MERGE (r:Report"):
             self.driver.nodes[params["doc_id"]] = dict(params["props"])
             return _FakeResult()
@@ -402,6 +413,46 @@ def test_neo4j_graph_interface_roundtrip_and_parity(tmp_path):
     neo.remove_document(doc.id)
     assert neo.get_report(doc.id) is None
     assert neo.get_facts(doc.id) == []
+    assert neo.stats() == (0, 0)
+    nx_graph.remove_document(doc.id)
+    assert nx_graph.stats() == (0, 0)
+
+
+def test_noise_metric_filtering():
+    from financial_rag.extraction import FinancialFactExtractor, is_noise_metric
+    from financial_rag.table_facts import extract_facts_from_structured_table
+
+    assert is_noise_metric("Digitally signed by CÔNG TY CỔ PHẦN THẾ GIỚI SỐ Date")
+    assert not is_noise_metric("Doanh thu thuần")
+
+    noisy_chunk = Chunk(
+        id="chk-noise",
+        document_id="doc-1",
+        source="x.pdf",
+        page=1,
+        text="Digitally signed by CONG TY A Date: 2026.\nDoanh thu thuần đạt 500 tỷ.",
+        year=2026,
+    )
+    facts = FinancialFactExtractor().extract(noisy_chunk)
+    assert [f.metric for f in facts] == ["Doanh thu thuần"]
+
+    st_chunk = Chunk(
+        id="chk-st-noise",
+        document_id="doc-1",
+        source="x.pdf",
+        page=2,
+        text="Bảng",
+        table=[
+            ["Chỉ tiêu", "2026"],
+            ["Digitally signed by CONG TY A Date", "100"],
+            ["Lợi nhuận gộp", "250"],
+        ],
+        table_unit="tỷ VND",
+        extraction_method="ocr",
+        table_structure_engine="slanet_plus",
+    )
+    st_facts = extract_facts_from_structured_table(st_chunk)
+    assert [f.metric for f in st_facts] == ["Lợi nhuận gộp"]
 
 
 def test_health_exposes_graph_backend(tmp_path, monkeypatch):

@@ -69,7 +69,21 @@ class KnowledgeGraph:
             self.graph.add_edge(document.id, fact.id, relation="HAS_FACT")
             self.graph.add_edge(fact.id, metric_id, relation="MEASURES")
             self.graph.add_edge(fact.id, fact.chunk_id, relation="SUPPORTED_BY")
+        self.prune_orphans(save=False)
         self.save()
+
+    def prune_orphans(self, *, save: bool = True) -> int:
+        orphans = [
+            node
+            for node, attrs in self.graph.nodes(data=True)
+            if attrs.get("kind") in {"Company", "Period", "Metric"}
+            and self.graph.degree(node) == 0
+        ]
+        if orphans:
+            self.graph.remove_nodes_from(orphans)
+            if save:
+                self.save()
+        return len(orphans)
 
     def remove_document(self, document_id: str) -> None:
         if document_id in self.graph:
@@ -80,6 +94,7 @@ class KnowledgeGraph:
                 and (a.get("document_id") == document_id or self.graph.has_edge(document_id, n))
             ]
             self.graph.remove_nodes_from(owned + [document_id])
+            self.prune_orphans(save=False)
             self.save()
 
     def facts_for_chunk(self, chunk_id: str) -> list[FinancialFact]:

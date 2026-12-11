@@ -256,3 +256,41 @@ def test_structured_table_skips_code_and_note_placeholder_columns():
     assert len(facts) == 1
     assert facts[0].period_label == "Số cuối kỳ"
     assert facts[0].value == 11975057778415.0
+
+
+def test_decode_colab_page_payload_skips_out_of_page_boxes():
+    from financial_rag.ingestion import DocumentLoader
+
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=500, height=700)
+        payload = {
+            "lines": [
+                {"text": "Hợp lệ", "bbox": [20, 20, 200, 40], "confidence": 0.95},
+                {"text": "Ngoài trang", "bbox": [9000, 9000, 9200, 9200], "confidence": 0.9},
+            ],
+            "tables": [[20, 50, 400, 200], [9000, 9000, 9500, 9500]],
+            "charts": [[0, 0, 0, 0]],
+            "structured_tables": [
+                {
+                    "bbox": [20, 50, 400, 200],
+                    "cells": [
+                        {"row": 0, "col": 0, "text": "Chỉ tiêu", "bbox": [20, 50, 150, 80]},
+                        {"row": 0, "col": 1, "text": "Lỗi", "bbox": [0, 0, 0, 0]},
+                    ],
+                },
+                {
+                    "bbox": [9000, 9000, 9500, 9500],
+                    "cells": [],
+                },
+            ],
+            "warnings": [],
+        }
+        spans, tables, charts, st_tables, warnings = DocumentLoader._decode_colab_page_payload(
+            page, payload, 2.0, (0, 0)
+        )
+    assert len(spans) == 1 and spans[0].text == "Hợp lệ"
+    assert len(tables) == 1
+    assert charts == []
+    assert len(st_tables) == 1 and len(st_tables[0].cells) == 1
+    assert any("Bỏ qua 1 vùng chữ OCR" in w for w in warnings)
+    assert any("Bỏ qua 4 vùng bảng/biểu đồ/ô" in w for w in warnings)

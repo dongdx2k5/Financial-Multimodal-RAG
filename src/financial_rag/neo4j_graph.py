@@ -218,8 +218,25 @@ class Neo4jKnowledgeGraph:
                     doc_id=document.id,
                     rows=fact_rows,
                 )
+            tx.run(self._PRUNE_ORPHANS_QUERY)
 
         self._run_write(_tx)
+
+    _PRUNE_ORPHANS_QUERY = """
+    MATCH (o)
+    WHERE (o:Company OR o:Period OR o:Metric)
+      AND COUNT { (o)--() } = 0
+    DELETE o
+    RETURN count(o) AS cnt
+    """
+
+    def prune_orphans(self) -> int:
+        """Delete orphaned Company, Period, and Metric nodes with no remaining relationships."""
+        def _tx(tx) -> int:
+            row = tx.run(self._PRUNE_ORPHANS_QUERY).single()
+            return int(row["cnt"]) if row else 0
+
+        return self._run_write(_tx)
 
     def remove_document(self, document_id: str) -> None:
         def _tx(tx) -> None:
@@ -233,6 +250,7 @@ class Neo4jKnowledgeGraph:
                 doc_id=document_id,
             )
             tx.run("MATCH (r:Report {id: $doc_id}) DETACH DELETE r", doc_id=document_id)
+            tx.run(self._PRUNE_ORPHANS_QUERY)
 
         self._run_write(_tx)
 

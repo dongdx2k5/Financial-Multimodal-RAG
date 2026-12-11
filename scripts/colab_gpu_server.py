@@ -510,6 +510,37 @@ def health() -> dict[str, Any]:
     }
 
 
+def _normalize_synthesis_citations(answer: str, evidence_text: str) -> str:
+    """Normalize comma-grouped citations and unambiguous [Trang P] refs to [i]."""
+    page_to_indices: dict[int, list[int]] = {}
+    for m in re.finditer(
+        r"^\s*\[(\d+)\]\s*Trang\s+(\d+)\s*:",
+        evidence_text,
+        flags=re.MULTILINE | re.IGNORECASE,
+    ):
+        idx, page = int(m.group(1)), int(m.group(2))
+        page_to_indices.setdefault(page, []).append(idx)
+
+    normalized = re.sub(
+        r"\[(\d+(?:\s*,\s*\d+)+)\]",
+        lambda m: " ".join(f"[{part.strip()}]" for part in m.group(1).split(",")),
+        answer,
+    )
+
+    def _replace_page_ref(match: re.Match[str]) -> str:
+        page = int(match.group(1))
+        indices = page_to_indices.get(page, [])
+        return f"[{indices[0]}]" if len(indices) == 1 else match.group(0)
+
+    normalized = re.sub(
+        r"[\[(]\s*Trang\s+(\d+)\s*[\])]",
+        _replace_page_ref,
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    return normalized
+
+
 @app.post("/v1/qa/synthesize", dependencies=[Depends(verify_auth)])
 def synthesize(req: SynthesizeRequest) -> dict[str, Any]:
     started = time.perf_counter()
@@ -517,10 +548,12 @@ def synthesize(req: SynthesizeRequest) -> dict[str, Any]:
         {
             "role": "system",
             "content": (
-                "Trả lời ngắn gọn bằng tiếng Việt chỉ dựa trên bằng chứng. "
-                "Mỗi ý một dòng và bắt buộc gắn trích dẫn [1], [2] đúng với bằng chứng. "
+                "Trả lời ngắn gọn bằng tiếng Việt chỉ dựa trên phần Bằng chứng. "
+                "Mỗi ý một dòng và BẮT BUỘC gắn mã trích dẫn [1], [2]... đúng với số thứ tự trong ngoặc vuông của Bằng chứng. "
+                "KHÔNG dùng [Trang 7] hay bỏ sót mã [1]; ví dụ đúng: "
+                "'Tài sản ngắn hạn cuối kỳ là 360.335.573.840 VND [1].' "
                 "Không tự tính toán hoặc làm tròn số; giữ nguyên số và đơn vị gốc. "
-                "Nếu nguồn không giải thích nguyên nhân thì phải nói rõ chưa đủ bằng chứng."
+                "Nếu nguồn không giải thích nguyên nhân thì phải nói rõ chưa đủ bằng chứng kèm mã [1]."
             ),
         },
         {
@@ -530,6 +563,7 @@ def synthesize(req: SynthesizeRequest) -> dict[str, Any]:
     ]
     with _GPU_LOCK:
         answer = _run_vlm(messages, max_new_tokens=450)
+    answer = _normalize_synthesis_citations(answer, req.evidence)
     return {
         "answer": answer,
         "model": VLM_MODEL_ID,

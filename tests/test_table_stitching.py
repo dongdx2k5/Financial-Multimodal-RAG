@@ -253,3 +253,104 @@ def test_colab_gpu_rejects_multi_column_spanning_numeric_box():
     doc = Document(id="span-guard", source="x.pdf", pages=[page], scope="consolidated")
     chunks, _ = extract_statement(page, doc)
     assert chunks == []
+
+
+def test_circular_43_2026_long_header_shifted_code_and_half_year():
+    from financial_rag.extraction import FinancialFactExtractor
+    from financial_rag.financial_tables import statement_kind
+
+    notes_text = (
+        "CÔNG TY CỔ PHẦN TẬP ĐOÀN XYZ\n"
+        "Tầng 1A, Tòa nhà Star City, Số 23 Lê Văn Lương, Hà Nội\n"
+        "BẢN THUYẾT MINH BÁO CÁO TÀI CHÍNH HỢP NHẤT GIỮA NIÊN ĐỘ\n"
+        "BÁO CÁO TÌNH HÌNH TÀI CHÍNH"
+    )
+    assert statement_kind(notes_text) is None
+
+    bal_page = PageContent(
+        page=7,
+        text=(
+            "CÔNG TY CỔ PHẦN TẬP ĐOÀN XYZ\n"
+            "MẪU SỐ B 01a - DN/HN\n"
+            "Tầng 1A, Tòa nhà Star City, Số 23 Lê Văn Lương\n"
+            "Ban hành kèm theo Thông tư số 43/2026/TT-BTC\n"
+            "Phường Thanh Xuân, Thành phố Hà Nội\n"
+            "Ngày 20 tháng 04 năm 2026 của Bộ trưởng Bộ Tài Chính\n"
+            "BÁO CÁO TÌNH HÌNH TÀI CHÍNH HỢP NHẤT GIỮA NIÊN ĐỘ\n"
+            "Tại ngày 30 tháng 06 năm 2026\n"
+            "Đơn vị: VND"
+        ),
+        width=595.0,
+        height=841.0,
+        extraction_method="ocr",
+        ocr_engine="colab_gpu",
+        words=[
+            [305, 145, 323, 160, "Mã", 0, 0, 0],
+            [338, 145, 362, 160, "Thuyết", 0, 0, 1],
+            [402, 148, 453, 165, "Số cuối kỳ", 0, 0, 2],
+            [490, 148, 539, 165, "Số đầu kỳ", 0, 0, 3],
+            [75, 172, 220, 186, "A. TÀI SẢN NGẮN HẠN", 0, 1, 0],
+            [304, 172, 323, 185, "100", 0, 1, 1],
+            [340, 172, 358, 185, "V.1", 0, 1, 2],
+            [390, 172, 460, 185, "360.335.573.840", 0, 1, 3],
+            [480, 172, 550, 185, "460.422.898.658", 0, 1, 4],
+            [75, 220, 220, 234, "TỔNG CỘNG TÀI SẢN", 0, 2, 0],
+            [304, 220, 323, 233, "280", 0, 2, 1],
+            [390, 220, 460, 233, "753.091.164.743", 0, 2, 2],
+            [480, 220, 550, 233, "832.849.836.596", 0, 2, 3],
+        ],
+    )
+    inc_page = PageContent(
+        page=9,
+        text=(
+            "CÔNG TY CỔ PHẦN TẬP ĐOÀN XYZ\n"
+            "MẪU SỐ B 02a - DN/HN\n"
+            "Tầng 1A, Tòa nhà Star City, Số 23 Lê Văn Lương\n"
+            "Ban hành kèm theo Thông tư số 43/2026/TT-BTC\n"
+            "Phường Thanh Xuân, Thành phố Hà Nội\n"
+            "Ngày 20 tháng 04 năm 2026 của Bộ trưởng Bộ Tài Chính\n"
+            "BÁO CÁO KẾT QUẢ HOẠT ĐỘNG KINH DOANH HỢP NHẤT GIỮA NIÊN ĐỘ\n"
+            "Cho kỳ kế toán 06 tháng kết thúc ngày 30 tháng 06 năm 2026\n"
+            "Đơn vị: VND"
+        ),
+        width=595.0,
+        height=841.0,
+        extraction_method="ocr",
+        ocr_engine="colab_gpu",
+        words=[
+            [324, 145, 340, 160, "Mã", 0, 0, 0],
+            [425, 149, 459, 165, "Kỳ này", 0, 0, 1],
+            [497, 150, 539, 165, "Kỳ trước", 0, 0, 2],
+            [75, 175, 220, 189, "Doanh thu thuần", 0, 1, 0],
+            [324, 175, 339, 188, "10", 0, 1, 1],
+            [405, 175, 470, 188, "281.701.115.874", 0, 1, 2],
+            [485, 175, 550, 188, "234.008.369.766", 0, 1, 3],
+        ],
+    )
+    doc = Document(
+        id="tt43-doc",
+        source="tt43.pdf",
+        pages=[bal_page, inc_page],
+        scope="consolidated",
+        ticker="TNT",
+        year=2026,
+    )
+    chunks = Chunker(900, 120).split(doc)
+    stmt_chunks = [c for c in chunks if c.financial_rows]
+    assert len(stmt_chunks) == 3
+
+    facts = [f for c in stmt_chunks for f in FinancialFactExtractor().extract(c)]
+    assert any(
+        f.statement == "balance"
+        and f.metric_code == "280"
+        and f.period_label == "2026-06-30"
+        and f.value == 753091164743.0
+        for f in facts
+    )
+    assert any(
+        f.statement == "income"
+        and f.metric_code == "10"
+        and f.period_label == "2026-H1"
+        and f.period_kind == "half_year"
+        for f in facts
+    )

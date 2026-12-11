@@ -10,6 +10,7 @@ import re
 import unicodedata
 from typing import Any
 
+from .extraction import is_noise_metric
 from .models import Chunk, FinancialFact, StructuredTable, TableCell
 
 _ROMAN_OR_CODE = re.compile(r"^(?:[IVXLC]+|[A-Z]|\d{1,4}(?:\.\d+)*)\.?$", re.IGNORECASE)
@@ -354,7 +355,12 @@ def extract_facts_from_structured_table(chunk: Chunk) -> list[FinancialFact]:
     quality = "ocr_unverified" if chunk.extraction_method == "ocr" else "unverified"
     for row_idx, row in enumerate(grid[header_rows:], start=header_rows):
         metric = (row[metric_col] if metric_col < len(row) else "").strip()
-        if not metric or parse_table_number(metric) is not None or _is_non_metric_header(metric):
+        if (
+            not metric
+            or parse_table_number(metric) is not None
+            or _is_non_metric_header(metric)
+            or is_noise_metric(metric)
+        ):
             continue
         for col_idx, (period_label, period_year, period_kind) in col_periods.items():
             if col_idx >= len(row):

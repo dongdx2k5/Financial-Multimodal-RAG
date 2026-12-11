@@ -75,7 +75,9 @@ METRICS = {
 
 
 def statement_kind(text):
-    header = fold(text[:180]).replace(" ", "")
+    header = fold(text[:550]).replace(" ", "")
+    if "banthuyetminh" in header or "thuyetminhbaocao" in header:
+        return None
     if "baocaoketqua" in header and "kinhdoanh" in header:
         return "income"
     if "baocaotinhhinh" in header or "bangcandoiketoan" in header:
@@ -109,14 +111,18 @@ def money(raw: str):
 
 
 def _period_span(header_text: str) -> str | None:
-    compact = fold(header_text).replace(" ", "")
-    if "bathang" in compact:
+    folded = fold(header_text)
+    compact = folded.replace(" ", "")
+    if "bathang" in compact or re.search(r"(?<!\d)0?3\s*thang", folded):
         return "quarter"
-    if "sauthang" in compact:
+    if "sauthang" in compact or "bannien" in compact or re.search(r"(?<!\d)0?6\s*thang", folded):
         return "half_year"
-    if "chinthang" in compact:
+    if "chinthang" in compact or re.search(r"(?<!\d)0?9\s*thang", folded):
         return "nine_months"
-    if any(token in compact for token in ("canam", "namtaichinh", "chokynam", "namketthuc")):
+    if (
+        any(token in compact for token in ("canam", "namtaichinh", "chokynam", "namketthuc"))
+        or re.search(r"(?<!\d)12\s*thang", folded)
+    ):
         return "year"
     return None
 
@@ -133,21 +139,74 @@ def _format_period(dt: date, kind: str, span: str | None) -> tuple[str, str]:
     return f"{dt.year}-Q{(dt.month - 1) // 3 + 1}", "quarter"
 
 
+def _parse_dmy(day: int, month: int, year: int) -> date | None:
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
 def _extract_reference_date(text: str) -> date | None:
     folded = fold(text)
-    if m := re.search(r"ngay\s+(\d{1,2})\s+thang\s+(\d{1,2})\s+nam\s+(20\d{2})", folded):
-        day, month, year = map(int, m.groups())
-        try:
-            return date(year, month, day)
-        except ValueError:
-            pass
-    if m := re.search(r"\b(\d{1,2})/(\d{1,2})/(20\d{2})\b", folded):
-        day, month, year = map(int, m.groups())
-        try:
-            return date(year, month, day)
-        except ValueError:
-            pass
-    return None
+    for pattern in (
+        r"(?:tai|ket\s+thuc|den)\s+ngay\s+(\d{1,2})\s+thang\s+(\d{1,2})\s+nam\s+(20\d{2})",
+        r"(?:tai|ket\s+thuc|den)\s+ngay\s+(\d{1,2})/(\d{1,2})/(20\d{2})",
+    ):
+        if m := re.search(pattern, folded):
+            day, month, year = map(int, m.groups())
+            if dt := _parse_dmy(day, month, year):
+                return dt
+
+    circular_markers = ("thong tu", "ban hanh", "bo truong", "bo tai chinh")
+    candidates: list[tuple[int, date, bool]] = []
+    for pattern in (
+        r"ngay\s+(\d{1,2})\s+thang\s+(\d{1,2})\s+nam\s+(20\d{2})",
+        r"\b(\d{1,2})/(\d{1,2})/(20\d{2})\b",
+    ):
+        for m in re.finditer(pattern, folded):
+            day, month, year = map(int, m.groups())
+            dt = _parse_dmy(day, month, year)
+            if not dt:
+                continue
+            window = folded[max(0, m.start() - 80) : m.end() + 80]
+            is_circular = any(marker in window for marker in circular_markers)
+            candidates.append((m.start(), dt, is_circular))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    for _, dt, is_circular in candidates:
+        if not is_circular:
+            return dt
+    return candidates[-1][1]
+
+
+def _code_x_bounds(
+    page: PageContent, header_y: float, starts: float
+) -> tuple[float, float] | None:
+    """Detect X-coordinate bounds for the 'Mã số' column from header words."""
+    code_cx: float | None = None
+    note_cxs: list[float] = []
+    for w in page.words:
+        if w[1] >= page.height * 0.30 or w[3] > header_y + 25:
+            continue
+        cx = (w[0] + w[2]) / 2
+        if not (page.width * 0.35 < cx < starts):
+            continue
+        label = re.sub(r"\s+", " ", fold(str(w[4]))).strip()
+        if label in {"ma", "ma so", "maso"} and code_cx is None:
+            code_cx = cx
+        elif any(token in label for token in ("thuyet", "minh")):
+            note_cxs.append(cx)
+    if code_cx is None:
+        return None
+    code_lo = max(page.width * 0.30, code_cx - page.width * 0.035)
+    code_hi = min(code_cx + page.width * 0.035, starts - 4.0)
+    right_notes = [cx for cx in note_cxs if cx > code_cx]
+    if right_notes:
+        code_hi = min(code_hi, (code_cx + min(right_notes)) / 2)
+    if code_hi <= code_lo:
+        return None
+    return (code_lo, code_hi)
 
 
 def _detect_relative_headers(page: PageContent, kind: str) -> list[tuple[list, date]]:
@@ -240,16 +299,18 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
             headers = rel_headers
 
     span = _period_span(page.text[:650])
+    code_lo, code_hi = page.width * 0.43, page.width * 0.50
     is_continuation = False
     # Check if page is continuing an active statement from the preceding page
     if context and context.get("kind") and page.page == context.get("page_num", -1) + 1:
         cand_kind = context["kind"]
         if kind is None or kind == cand_kind:
+            cand_lo, cand_hi = context.get("code_bounds", (page.width * 0.43, page.width * 0.50))
             all_words = page.words + page.secondary_words
             has_codes = any(
                 w[4].strip(".") in METRICS[cand_kind]
                 for w in all_words
-                if page.width * 0.43 < (w[0] + w[2]) / 2 < page.width * 0.50
+                if cand_lo < (w[0] + w[2]) / 2 < cand_hi
             ) or bool(page.recovered_codes)
             needs_stitch = len(headers) != 2 or kind is None or (cand_kind != "balance" and span is None)
             if has_codes and needs_stitch:
@@ -261,12 +322,14 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                     starts = centers[0] - (centers[1] - centers[0]) * 0.58
                     ends = centers[1] + (centers[1] - centers[0]) * 0.6
                     header_y = max(w[3] for w, _ in headers)
+                    code_lo, code_hi = _code_x_bounds(page, header_y, starts) or (cand_lo, cand_hi)
                 else:
                     headers = context["headers"]
                     boundary = context["boundary"]
                     starts = context["starts"]
                     ends = context["ends"]
                     header_y = -10.0  # Do not clip rows near the top of a continuation page.
+                    code_lo, code_hi = cand_lo, cand_hi
                 is_continuation = True
                 warnings.append(
                     f"Trang {page.page}: nối tiếp bảng {kind} từ trang {context['page_num']}."
@@ -286,6 +349,10 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
         starts = centers[0] - (centers[1] - centers[0]) * 0.58
         ends = centers[1] + (centers[1] - centers[0]) * 0.6
         header_y = max(w[3] for w, _ in headers)
+        code_lo, code_hi = _code_x_bounds(page, header_y, starts) or (
+            page.width * 0.43,
+            page.width * 0.50,
+        )
         if kind != "balance" and span is None:
             if context:
                 context.clear()
@@ -305,7 +372,7 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
         code_words = [
             w
             for w in words
-            if page.width * 0.43 < (w[0] + w[2]) / 2 < page.width * 0.50
+            if code_lo < (w[0] + w[2]) / 2 < code_hi
             and w[4].strip(".") in METRICS[kind]
         ]
         if not code_words:
@@ -313,7 +380,7 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                 w
                 for w in page.secondary_words
                 if abs((w[1] + w[3]) / 2 - y) <= 4
-                and page.width * 0.43 < (w[0] + w[2]) / 2 < page.width * 0.50
+                and code_lo < (w[0] + w[2]) / 2 < code_hi
                 and w[4].strip(".") in METRICS[kind]
             ]
         code_note = None
@@ -426,6 +493,7 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                     "boundary": boundary,
                     "starts": starts,
                     "ends": ends,
+                    "code_bounds": (code_lo, code_hi),
                     "page_num": page.page,
                 }
             )

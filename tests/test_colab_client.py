@@ -518,3 +518,30 @@ def test_colab_server_rapidocr_cpu_fallback_and_client_http_detail(monkeypatch):
     monkeypatch.setattr("financial_rag.colab_client.urlopen", lambda *a, **k: (_ for _ in ()).throw(err))
     with pytest.raises(ColabGPUError, match="ORT CUDA failed"):
         synthesize(Settings(colab_gpu_url="https://x.trycloudflare.com"), "Q", "[1] Evidence")
+
+
+def test_comma_citations_and_server_page_ref_normalization():
+    import scripts.colab_gpu_server as server
+
+    evidence = [
+        Evidence(chunk_id="a", source="a.pdf", page=7, text="Tài sản ngắn hạn 360.335.573.840 VND", score=1),
+        Evidence(chunk_id="b", source="a.pdf", page=8, text="Vốn chủ sở hữu 681.060.484.985 VND", score=1),
+    ]
+    assert (
+        validate_output(
+            "Tài sản ngắn hạn 360.335.573.840 VND và VCSH 681.060.484.985 VND [1, 2].",
+            evidence,
+        )
+        is None
+    )
+    assert (
+        validate_output("Tài sản ngắn hạn 999 VND [1, 2].", evidence)
+        is not None
+    )
+
+    evidence_text = "[1] Trang 7: | TÀI SẢN |\n\n[2] Trang 8: | NGUỒN VỐN |"
+    raw = "Tài sản ngắn hạn 360.335.573.840 VND [Trang 7].\nVốn chủ sở hữu 681.060.484.985 VND [1, 2]."
+    normalized = server._normalize_synthesis_citations(raw, evidence_text)
+    assert "[1]." in normalized
+    assert "[1] [2]." in normalized
+    assert validate_output(normalized, evidence) is None
