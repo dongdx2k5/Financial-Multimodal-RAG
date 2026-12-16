@@ -151,3 +151,72 @@ def test_local_model_required_without_download(tmp_path):
     # Missing optional package OR local weights both fail with a clear domain error.
     with pytest.raises(TableStructureError):
         backend._load_engine()
+
+
+def test_ambiguous_merged_columns_cell_level_ocr_fallback():
+    cells_spec = [cell([0, 0, 100, 20]), cell([100, 0, 200, 20], col=1)]
+    assigned, warnings, amb_lines, amb_indices = assign_text_to_cells(
+        cells_spec,
+        [{"text": "1.000 2.000", "bbox": [70, 2, 170, 18]}],
+        return_ambiguous=True,
+    )
+    assert all(not c["text"] for c in assigned)
+    assert len(amb_lines) == 1 and amb_lines[0]["text"] == "1.000 2.000"
+    assert amb_indices == [0, 1]
+    assert any("giao nhiều ô" in w for w in warnings)
+
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=400, height=200)
+        page.insert_text((15, 35), "Tiền")
+        page.insert_text((130, 35), "1.000")
+        page.insert_text((230, 35), "2.000")
+
+        dpi = 144
+        scale = dpi / 72.0
+        backend = SLANetTableBackend(dpi=dpi)
+        # Table region [10, 20, 310, 50] -> pixel size 600 x 60
+        backend._engine = lambda _image: SimpleNamespace(
+            cell_bboxes=[
+                [
+                    [0, 0, int(100 * scale), int(30 * scale)],
+                    [int(100 * scale), 0, int(200 * scale), int(30 * scale)],
+                    [int(200 * scale), 0, int(300 * scale), int(30 * scale)],
+                ]
+            ],
+            logic_points=[[[0, 0, 0, 0], [0, 0, 1, 1], [0, 0, 2, 2]]],
+        )
+        ocr_lines = [
+            {"text": "Tiền", "bbox": [12, 24, 60, 42], "confidence": 0.96},
+            {"text": "1.000 2.000", "bbox": [140, 24, 280, 42], "confidence": 0.9},
+        ]
+
+        # Without cell_recognizer: both crossed numeric cells stay empty.
+        without_rec = backend.extract_tables(page, ocr_lines, regions=[[10, 20, 310, 50]])
+        assert [c["text"] for c in without_rec[0]["cells"]] == ["Tiền", "", ""]
+
+        # With cell_recognizer: crops only the 2 empty ambiguous cells and fills them cleanly.
+        captured_crops = []
+
+        class FakeRecognizer:
+            def recognize_images(self, crops):
+                captured_crops.extend(crops)
+                return [("1.000", 0.94), ("2.000", 0.91)]
+
+        with_rec = backend.extract_tables(
+            page,
+            ocr_lines,
+            regions=[[10, 20, 310, 50]],
+            cell_recognizer=FakeRecognizer(),
+        )
+        assert len(captured_crops) == 2
+        for crop in captured_crops:
+            if hasattr(crop, "mode"):
+                assert crop.mode == "RGB" and crop.width > 0 and crop.height > 0
+            else:
+                assert crop.ndim == 3 and crop.shape[2] == 3 and crop.shape[0] > 0 and crop.shape[1] > 0
+        assert [(c["text"], c["confidence"]) for c in with_rec[0]["cells"]] == [
+            ("Tiền", 0.96),
+            ("1.000", 0.94),
+            ("2.000", 0.91),
+        ]
+        assert any("2 ô trống giao nhiều cột bằng cell-level OCR" in w for w in with_rec[0]["warnings"])

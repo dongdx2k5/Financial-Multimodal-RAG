@@ -10,7 +10,36 @@
   const fmtNum = (value, maxFrac = 2) =>
     new Intl.NumberFormat('vi-VN', { maximumFractionDigits: maxFrac }).format(value);
 
+  function parseVietnameseNumberInput(raw) {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed) return NaN;
+    const negativeParen = trimmed.startsWith('(') && trimmed.endsWith(')');
+    let cleaned = trimmed.replace(/^\(|\)$/g, '').replace(/\s+/g, '');
+    if (!/^[-+]?\d[\d.,]*$/.test(cleaned)) return NaN;
+    let sign = 1;
+    if (cleaned.startsWith('-')) {
+      sign = -1;
+      cleaned = cleaned.slice(1);
+    } else if (cleaned.startsWith('+')) {
+      cleaned = cleaned.slice(1);
+    }
+    if (negativeParen) sign = -1;
+    if (!cleaned) return NaN;
+    if (cleaned.includes('.') && cleaned.includes(',')) {
+      cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+    } else if ((cleaned.match(/\./g) || []).length > 1 || /^\d{1,3}(?:\.\d{3})+$/.test(cleaned)) {
+      cleaned = cleaned.replace(/\./g, '');
+    } else if ((cleaned.match(/,/g) || []).length > 1 || /^\d{1,3}(?:,\d{3})+$/.test(cleaned)) {
+      cleaned = cleaned.replace(/,/g, '');
+    } else {
+      cleaned = cleaned.replace(',', '.');
+    }
+    const num = Number(cleaned);
+    return Number.isFinite(num) ? sign * num : NaN;
+  }
+
   const scopes = { separate: 'Báo cáo riêng', consolidated: 'Hợp nhất', unknown: 'Chưa rõ phạm vi' };
+  const standards = { tt99: 'TT99', tt200: 'TT200', unknown: 'Chưa rõ chuẩn' };
   const qualities = {
     consistent: ['Khớp công thức', 'ok'],
     verified: ['Đã xác minh tay', 'ok'],
@@ -23,15 +52,21 @@
   let facts = [];
   let currentAnalysis = null;
   let colabReady = false;
-  let viewerState = { docId: null, page: 1, maxPages: 1, chunkId: null, zoom: 100 };
+  let viewerState = { docId: null, page: 1, maxPages: 1, chunkId: null, factId: null, zoom: 100 };
   let graphState = { nodes: [], edges: [], positions: {}, panX: 0, panY: 0, scale: 1, dragging: false, lastX: 0, lastY: 0, selected: null };
   const chatHistoryByDoc = new Map();
 
   async function request(url, options) {
     const r = await fetch(url, options);
-    const d = await r.json();
+    const rawText = await r.text();
+    let d = {};
+    try {
+      d = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      d = { detail: rawText || `HTTP ${r.status}` };
+    }
     if (!r.ok) {
-      throw Error(typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail));
+      throw Error(typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail || d));
     }
     return d;
   }
@@ -50,13 +85,14 @@
   });
 
   // ---- PDF Split-Pane Viewer ----
-  function openSourcePage(docId, page, chunkId = null, bbox = null) {
+  function openSourcePage(docId, page, chunkId = null, bbox = null, factId = null) {
     const doc = docs.find((d) => d.id === docId);
     const total = currentAnalysis?.metadata?.pages || 999;
     viewerState.docId = docId;
     viewerState.page = Math.max(1, Number(page) || 1);
     viewerState.maxPages = total;
     viewerState.chunkId = chunkId;
+    viewerState.factId = factId;
 
     const img = el('sourceImage');
     const isPdf = !doc || /\.pdf$/i.test(doc.name || '');
@@ -67,7 +103,11 @@
       return;
     }
 
-    const query = chunkId ? `?chunk_id=${encodeURIComponent(chunkId)}` : '';
+    const params = new URLSearchParams();
+    if (chunkId) params.set('chunk_id', chunkId);
+    if (factId) params.set('fact_id', factId);
+    const queryStr = params.toString();
+    const query = queryStr ? `?${queryStr}` : '';
     el('viewerTitle').textContent = `Trang PDF ${viewerState.page} · ${
       bbox ? 'đang tô cam vùng bằng chứng' : 'xem trang gốc'
     }`;
@@ -85,12 +125,12 @@
 
   el('prevPage').onclick = () => {
     if (viewerState.docId && viewerState.page > 1) {
-      openSourcePage(viewerState.docId, viewerState.page - 1, null, null);
+      openSourcePage(viewerState.docId, viewerState.page - 1, null, null, null);
     }
   };
   el('nextPage').onclick = () => {
     if (viewerState.docId && viewerState.page < viewerState.maxPages) {
-      openSourcePage(viewerState.docId, viewerState.page + 1, null, null);
+      openSourcePage(viewerState.docId, viewerState.page + 1, null, null, null);
     }
   };
   el('zoomIn').onclick = () => {
@@ -104,10 +144,10 @@
     el('sourceImage').style.width = `${viewerState.zoom}%`;
   };
 
-  function sourceButton(docId, page, chunkId, bbox, label = 'Xem nguồn') {
+  function sourceButton(docId, page, chunkId, bbox, label = 'Xem nguồn', factId = null) {
     const b = make('button', label, 'secondary sm');
     b.type = 'button';
-    b.onclick = () => openSourcePage(docId, page, chunkId, bbox);
+    b.onclick = () => openSourcePage(docId, page, chunkId, bbox, factId);
     return b;
   }
 
@@ -226,6 +266,7 @@
     el('answer').textContent = '';
     el('mode').textContent = '';
     el('warnings').replaceChildren();
+    el('vlmRecoverStatus').textContent = '';
     el('trace').hidden = true;
     el('evidence').replaceChildren();
     renderChatHistory(id);
@@ -245,11 +286,14 @@
     } else {
       facts = [];
       currentAnalysis = null;
-      viewerState = { ...viewerState, docId: null, page: 1, maxPages: 1, chunkId: null };
+      viewerState = { ...viewerState, docId: null, page: 1, maxPages: 1, chunkId: null, factId: null };
       el('reportInfo').textContent = '';
       el('original').removeAttribute('href');
       el('summaryWarning').textContent = '';
+      el('vlmRecoverStatus').textContent = '';
       el('facts').replaceChildren();
+      el('tablesCount').textContent = '0 bảng';
+      el('extractedTables').replaceChildren();
       el('kpiGrid').replaceChildren();
       el('kpiChart').replaceChildren();
       el('ratiosList').replaceChildren();
@@ -279,8 +323,14 @@
     const svg = el('kpiChart');
     svg.replaceChildren();
     const ns = 'http://www.w3.org/2000/svg';
+    const has280 = factList.some((f) => f.metric_code === '280');
     const picked = factList
-      .filter((f) => ['10', '60', '280', '400'].includes(f.metric_code) || f.statement === 'chart')
+      .filter(
+        (f) =>
+          ['10', '60', '280', '400'].includes(f.metric_code) ||
+          (f.metric_code === '270' && !has280) ||
+          f.statement === 'chart'
+      )
       .slice(0, 8);
     if (!picked.length) {
       const txt = document.createElementNS(ns, 'text');
@@ -343,12 +393,39 @@
       const qTd = make('td');
       const [qLabel, qCls] = qualities[f.quality] || [f.quality, 'neutral'];
       qTd.append(make('span', qLabel, `badge ${qCls}`));
+      if (f.suggested_value !== null && f.suggested_value !== undefined) {
+        const sugLabel = `Đề xuất VLM: ${f.suggested_raw_value || fmtNum(f.suggested_value, 4)} ${f.unit || ''}`.trim();
+        const sugBadge = make('div', sugLabel, 'badge sug');
+        if (f.suggestion_note) sugBadge.title = f.suggestion_note;
+        qTd.append(sugBadge);
+      }
       tr.append(qTd);
 
       const actTd = make('td');
       const actRow = make('div', '', 'row');
       actRow.style.gap = '4px';
-      actRow.append(sourceButton(docId, f.page, f.chunk_id, f.bbox, `Tr.${f.page}`));
+      actRow.append(sourceButton(docId, f.page, f.chunk_id, f.bbox, `Tr.${f.page}`, f.id));
+
+      if (f.suggested_value !== null && f.suggested_value !== undefined) {
+        const applyBtn = make('button', 'Áp dụng & Duyệt', 'apply-sug sm');
+        applyBtn.type = 'button';
+        applyBtn.onclick = async () => {
+          await request(`/facts/${encodeURIComponent(f.id)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              value: f.suggested_value,
+              raw_value: f.suggested_raw_value || String(f.suggested_value),
+              quality: 'verified',
+              recognition_note: f.suggestion_note
+                ? `Đã duyệt đề xuất VLM: ${f.suggestion_note}`
+                : 'Đã đối chiếu PDF và áp dụng đề xuất VLM.',
+            }),
+          });
+          await showReport();
+        };
+        actRow.append(applyBtn);
+      }
 
       const verifyBtn = make('button', 'Xác minh', 'secondary sm');
       verifyBtn.type = 'button';
@@ -364,9 +441,9 @@
       const editBtn = make('button', 'Sửa', 'secondary sm');
       editBtn.type = 'button';
       editBtn.onclick = async () => {
-        const nextStr = window.prompt(`Nhập giá trị số mới cho "${f.metric}" (${f.period_label || f.period}):`, String(f.value));
+        const nextStr = window.prompt(`Nhập giá trị số mới cho "${f.metric}" (${f.period_label || f.period}):`, f.raw_value || String(f.value));
         if (nextStr === null) return;
-        const parsed = Number(nextStr.replace(/\s+/g, '').replace(',', '.'));
+        const parsed = parseVietnameseNumberInput(nextStr);
         if (!Number.isFinite(parsed)) {
           window.alert('Giá trị không hợp lệ.');
           return;
@@ -393,6 +470,24 @@
   el('stmtFilter').onchange = renderFacts;
   el('qualityFilter').onchange = renderFacts;
 
+  el('recoverVlmBtn').onclick = async () => {
+    const id = el('docs').value;
+    if (!id) return;
+    const btn = el('recoverVlmBtn');
+    btn.disabled = true;
+    el('vlmRecoverStatus').textContent = 'Đang gửi vùng dòng lỗi sang Colab VLM…';
+    try {
+      const r = await request(`/documents/${encodeURIComponent(id)}/recover-vlm`, { method: 'POST' });
+      const warnText = (r.warnings || []).length ? ` (${r.warnings.join('; ')})` : '';
+      el('vlmRecoverStatus').textContent = `Đã tạo ${r.suggestions_count || 0} đề xuất VLM${warnText}.`;
+      await showReport();
+    } catch (err) {
+      el('vlmRecoverStatus').textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
   async function showReport() {
     const id = el('docs').value;
     if (!id) return;
@@ -402,7 +497,8 @@
     facts = d.facts || [];
     const m = d.metadata || {};
 
-    el('reportInfo').textContent = `${scopes[m.scope] || 'Báo cáo'} · ${m.pages || '?'} trang · ${m.ocr_pages || 0} OCR · ${facts.length} fact`;
+    const stdLabel = standards[m.accounting_standard] || m.accounting_standard || '';
+    el('reportInfo').textContent = `${scopes[m.scope] || 'Báo cáo'}${stdLabel ? ` · ${stdLabel}` : ''} · ${m.pages || '?'} trang · ${m.ocr_pages || 0} OCR · ${facts.length} fact`;
     el('original').href = `/documents/${encodeURIComponent(id)}/file`;
     el('exportLink').href = `/documents/${encodeURIComponent(id)}/export`;
     el('summaryWarning').textContent = d.summary?.warning || '';
@@ -423,7 +519,7 @@
       if (f) {
         const wrap = make('div', '', '');
         wrap.style.marginTop = '6px';
-        wrap.append(sourceButton(id, f.page, f.chunk_id, f.bbox, `Nguồn tr.${f.page}`));
+        wrap.append(sourceButton(id, f.page, f.chunk_id, f.bbox, `Nguồn tr.${f.page}`, f.id));
         card.append(wrap);
       }
       grid.append(card);
@@ -466,8 +562,77 @@
 
     renderSvgChart(facts);
     renderFacts();
+    await loadExtractedTables(id);
     if (m.pages && (!viewerState.docId || viewerState.docId !== id)) {
-      openSourcePage(id, 1, null, null);
+      openSourcePage(id, 1, null, null, null);
+    }
+  }
+
+  function renderExtractedTables(docId, tableList) {
+    const container = el('extractedTables');
+    const counter = el('tablesCount');
+    container.replaceChildren();
+    counter.textContent = `${tableList.length} bảng`;
+    if (!tableList.length) {
+      container.append(make('small', 'Chưa có bảng cấu trúc nào được trích xuất cho báo cáo này.'));
+      return;
+    }
+    tableList.forEach((tbl, idx) => {
+      const card = make('div', '', 'extracted-table-card');
+      const head = make('div', '', 'extracted-table-head');
+      const titleParts = [
+        `Bảng #${idx + 1}`,
+        `Trang ${tbl.page}`,
+        tbl.engine || 'unknown',
+        tbl.unit ? `Đơn vị: ${tbl.unit}` : null,
+      ].filter(Boolean);
+      head.append(make('strong', titleParts.join(' · ')));
+      head.append(sourceButton(docId, tbl.page, null, tbl.bbox, `Xem trang ${tbl.page}`));
+      card.append(head);
+
+      if ((tbl.warnings || []).length) {
+        card.append(make('div', tbl.warnings.join('; '), 'warn-box soft'));
+      }
+
+      const grid = tbl.grid || [];
+      if (grid.length) {
+        const scroll = make('div', '', 'table-scroll');
+        const table = document.createElement('table');
+        const thead = document.createElement('thead');
+        const headTr = document.createElement('tr');
+        (grid[0] || []).forEach((cell) => {
+          headTr.append(make('th', cell || ''));
+        });
+        thead.append(headTr);
+        table.append(thead);
+
+        const tbody = document.createElement('tbody');
+        grid.slice(1).forEach((row) => {
+          const tr = document.createElement('tr');
+          (row || []).forEach((cell) => {
+            tr.append(make('td', cell || ''));
+          });
+          tbody.append(tr);
+        });
+        table.append(tbody);
+        scroll.append(table);
+        card.append(scroll);
+      } else {
+        card.append(make('small', 'Bảng không có nội dung ô để hiển thị.'));
+      }
+      container.append(card);
+    });
+  }
+
+  async function loadExtractedTables(docId) {
+    try {
+      const payload = await request(`/documents/${encodeURIComponent(docId)}/tables`);
+      if (el('docs').value !== docId) return;
+      renderExtractedTables(docId, payload.tables || []);
+    } catch {
+      if (el('docs').value !== docId) return;
+      el('tablesCount').textContent = '0 bảng';
+      el('extractedTables').replaceChildren(make('small', 'Không tải được danh sách bảng trích xuất.'));
     }
   }
 
@@ -537,7 +702,8 @@
           const btn = make('button', part, 'cite-btn');
           btn.type = 'button';
           btn.title = `Mở trang ${ev.page}`;
-          btn.onclick = () => openSourcePage(ev.document_id || docId, ev.page, ev.chunk_id, ev.bbox);
+          const citeFactId = (ev.graph_facts || []).length === 1 ? ev.graph_facts[0].id : null;
+          btn.onclick = () => openSourcePage(ev.document_id || docId, ev.page, ev.chunk_id, ev.bbox, citeFactId);
           container.append(btn);
           continue;
         }
@@ -589,9 +755,12 @@
       if (el('docs').value !== reportId) return;
 
       renderRichAnswer(el('answer'), d.answer, d.evidence || [], reportId);
+      const hasColabFallbackWarn = (d.warnings || []).some((w) =>
+        /colab.*(?:bận|đang xử lý|không khả dụng|bằng chứng gốc|trả về bằng chứng)/i.test(w)
+      );
       const statusMap = {
         answered: d.mode === 'llm' ? 'Colab GPU có trích dẫn' : 'Đã trả lời từ dữ kiện',
-        evidence_only: 'Chỉ có đoạn liên quan',
+        evidence_only: hasColabFallbackWarn ? 'Bằng chứng gốc (Colab fallback)' : 'Chỉ có đoạn liên quan',
         needs_clarification: 'Cần làm rõ câu hỏi',
         insufficient_evidence: 'Chưa đủ bằng chứng',
       };
@@ -602,7 +771,9 @@
       el('traceText').textContent = `${(d.steps || []).map((s, i) => `${i + 1}. ${s}`).join('\n')}\nMã xử lý: ${d.reason_code || d.mode}`;
 
       for (const w of d.warnings || []) {
-        el('warnings').append(make('div', w, 'warn-box'));
+        const isColabSoft = /colab.*(?:bận|đang xử lý|không khả dụng|bằng chứng gốc|trả về bằng chứng)/i.test(w);
+        const text = isColabSoft ? `Lưu ý Colab GPU: ${w}` : w;
+        el('warnings').append(make('div', text, isColabSoft ? 'warn-box soft' : 'warn-box'));
       }
 
       (d.evidence || []).forEach((v, i) => {
@@ -611,14 +782,16 @@
         head.style.justifyContent = 'space-between';
         head.append(make('strong', `[${i + 1}] Trang ${v.page} · ${v.extraction_method || 'text'}`));
         if (v.document_id) {
-          head.append(sourceButton(v.document_id, v.page, v.chunk_id, v.bbox, 'Xem trên PDF'));
+          const evFactId = (v.graph_facts || []).length === 1 ? v.graph_facts[0].id : null;
+          head.append(sourceButton(v.document_id, v.page, v.chunk_id, v.bbox, 'Xem trên PDF', evFactId));
         }
         box.append(head, make('pre', v.text));
         el('evidence').append(box);
       });
 
       if ((d.evidence || []).length && d.evidence[0].document_id) {
-        openSourcePage(d.evidence[0].document_id, d.evidence[0].page, d.evidence[0].chunk_id, d.evidence[0].bbox);
+        const firstFactId = (d.evidence[0].graph_facts || []).length === 1 ? d.evidence[0].graph_facts[0].id : null;
+        openSourcePage(d.evidence[0].document_id, d.evidence[0].page, d.evidence[0].chunk_id, d.evidence[0].bbox, firstFactId);
       }
 
       const hist = chatHistoryByDoc.get(reportId) || [];
@@ -651,7 +824,10 @@
   };
 
   el('cmpBtn').onclick = async () => {
-    const [statement, metricCode] = el('cmpMetric').value.split(':');
+    const sel = el('cmpMetric');
+    const opt = sel.options[sel.selectedIndex];
+    const [statement, metricCode] = sel.value.split(':');
+    const canonicalMetric = opt?.dataset?.canonical || null;
     try {
       const d = await request('/compare', {
         method: 'POST',
@@ -662,6 +838,7 @@
           statement,
           metric_code: metricCode,
           operation: el('cmpOp').value,
+          canonical_metric: canonicalMetric,
         }),
       });
       el('cmpResult').textContent = `${d.formula} = ${fmtNum(Number(d.value))} ${d.unit}`;

@@ -291,6 +291,89 @@ def test_decode_colab_page_payload_skips_out_of_page_boxes():
     assert len(spans) == 1 and spans[0].text == "Hợp lệ"
     assert len(tables) == 1
     assert charts == []
-    assert len(st_tables) == 1 and len(st_tables[0].cells) == 1
+    assert len(st_tables) == 1 and len(st_tables[0].cells) == 2
+    assert st_tables[0].cells[1].text == "Lỗi"
+    assert st_tables[0].cells[1].bbox is None
     assert any("Bỏ qua 1 vùng chữ OCR" in w for w in warnings)
     assert any("Bỏ qua 4 vùng bảng/biểu đồ/ô" in w for w in warnings)
+
+
+def test_paddleocr_vl_merged_header_ingest_end_to_end(tmp_path, monkeypatch):
+    from financial_rag.table_parsers import parse_otsl_table
+
+    pdf_path = tmp_path / "scanned_paddle.pdf"
+    with pymupdf.open() as pdf:
+        pdf.new_page(width=600, height=800)
+        pdf.save(pdf_path)
+
+    dpi_scale = 200.0 / 72.0
+    otsl = (
+        "<otsl>"
+        "<fcel>Chỉ tiêu<fcel>Năm tài chính<lcel><nl>"
+        "<ucel><fcel>2026 (tỷ đồng)<fcel>2025<nl>"
+        "<fcel>Lợi nhuận gộp<fcel>3.450<fcel>3.100<nl>"
+        "</otsl>"
+    )
+    cells = parse_otsl_table(otsl)
+
+    def fake_parse_page(_settings, _img_bytes, *, dpi=200):
+        return {
+            "width": int(600 * dpi_scale),
+            "height": int(800 * dpi_scale),
+            "lines": [
+                {
+                    "text": "Lợi nhuận gộp",
+                    "bbox": [45 * dpi_scale, 130 * dpi_scale, 220 * dpi_scale, 150 * dpi_scale],
+                    "confidence": 0.96,
+                }
+            ],
+            "tables": [[40 * dpi_scale, 60 * dpi_scale, 540 * dpi_scale, 220 * dpi_scale]],
+            "charts": [],
+            "structured_tables": [
+                {
+                    "bbox": [40 * dpi_scale, 60 * dpi_scale, 540 * dpi_scale, 220 * dpi_scale],
+                    "engine": "paddleocr_vl_1.8",
+                    "region_source": "doclayout_yolo",
+                    "warnings": [],
+                    "cells": cells,
+                }
+            ],
+            "warnings": [],
+        }
+
+    monkeypatch.setattr("financial_rag.colab_client.parse_page_remote", fake_parse_page)
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        ocr_enabled=True,
+        ocr_backend="colab_gpu",
+        layout_backend="colab_gpu",
+        table_backend="colab_gpu",
+        colab_gpu_url="https://demo.trycloudflare.com",
+        colab_table_pipeline_enabled=True,
+        colab_table_engine="paddleocr_vl",
+        extract_structured_table_facts=True,
+        chart_extraction_enabled=False,
+    )
+    service = FinancialRAGService(cfg)
+    res = service.ingest(pdf_path, ticker="FPT", year=2026)
+    doc_id = res["document_id"]
+    assert res["structured_tables"] == 1
+    assert res["tables_exported"] == 1
+    assert res["facts"] == 2
+
+    tables_payload = json.loads(
+        (cfg.data_dir / "processed" / "tables" / f"{doc_id}.json").read_text(encoding="utf-8")
+    )
+    tbl = tables_payload["tables"][0]
+    assert tbl["engine"] == "paddleocr_vl_1.8"
+    assert tbl["rows"][0]["metric"] == "Lợi nhuận gộp"
+    assert tbl["rows"][0]["values"]["Năm tài chính 2026 (tỷ đồng)"]["value"] == 3450.0
+    assert tbl["rows"][0]["values"]["Năm tài chính 2025"]["value"] == 3100.0
+
+    facts = service.store.load_facts(doc_id)
+    assert len(facts) == 2
+    assert {f.period_label for f in facts} == {"2026", "2025"}
+    # Cell bbox was None -> safely fell back to table bbox
+    assert all(f.bbox == pytest.approx([40.0, 60.0, 540.0, 220.0], abs=0.2) for f in facts)
+    assert len(service.graph.get_facts(doc_id)) == 2
+

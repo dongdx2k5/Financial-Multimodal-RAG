@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -6,6 +7,97 @@ import networkx as nx
 
 from .models import Chunk, Document, FinancialFact, GraphExport
 from .storage import atomic_json
+
+METRIC_HIERARCHY: dict[str, str] = {
+    "Tiền và các khoản tương đương tiền": "Tài sản ngắn hạn",
+    "Đầu tư tài chính ngắn hạn": "Tài sản ngắn hạn",
+    "Phải thu ngắn hạn": "Tài sản ngắn hạn",
+    "Hàng tồn kho": "Tài sản ngắn hạn",
+    "Tài sản ngắn hạn khác": "Tài sản ngắn hạn",
+    "Phải thu dài hạn": "Tài sản dài hạn",
+    "Tài sản cố định": "Tài sản dài hạn",
+    "Bất động sản đầu tư": "Tài sản dài hạn",
+    "Tài sản dở dang dài hạn": "Tài sản dài hạn",
+    "Đầu tư tài chính dài hạn": "Tài sản dài hạn",
+    "Tài sản dài hạn khác": "Tài sản dài hạn",
+    "Tài sản ngắn hạn": "Tổng tài sản",
+    "Tài sản dài hạn": "Tổng tài sản",
+    "Nợ ngắn hạn": "Nợ phải trả",
+    "Nợ dài hạn": "Nợ phải trả",
+    "Nợ phải trả": "Tổng nguồn vốn",
+    "Vốn chủ sở hữu": "Tổng nguồn vốn",
+    "Doanh thu thuần": "Lợi nhuận gộp",
+    "Giá vốn hàng bán": "Lợi nhuận gộp",
+    "Lợi nhuận gộp": "Lợi nhuận thuần từ hoạt động kinh doanh",
+    "Lãi/lỗ của hoạt động bán, thanh lý bất động sản đầu tư": "Lợi nhuận thuần từ hoạt động kinh doanh",
+    "Doanh thu hoạt động tài chính": "Lợi nhuận thuần từ hoạt động kinh doanh",
+    "Chi phí tài chính": "Lợi nhuận thuần từ hoạt động kinh doanh",
+    "Chi phí lãi vay": "Chi phí tài chính",
+    "Chi phí bán hàng": "Lợi nhuận thuần từ hoạt động kinh doanh",
+    "Chi phí quản lý doanh nghiệp": "Lợi nhuận thuần từ hoạt động kinh doanh",
+    "Thu nhập khác": "Lợi nhuận khác",
+    "Chi phí khác": "Lợi nhuận khác",
+    "Lợi nhuận thuần từ hoạt động kinh doanh": "Lợi nhuận trước thuế",
+    "Lợi nhuận khác": "Lợi nhuận trước thuế",
+    "Lợi nhuận trước thuế": "Lợi nhuận sau thuế",
+    "Thuế TNDN hiện hành": "Lợi nhuận sau thuế",
+    "Thuế TNDN hoãn lại": "Lợi nhuận sau thuế",
+    "Lưu chuyển tiền thuần từ hoạt động kinh doanh": "Lưu chuyển tiền thuần trong kỳ",
+    "Lưu chuyển tiền thuần từ hoạt động đầu tư": "Lưu chuyển tiền thuần trong kỳ",
+    "Lưu chuyển tiền thuần từ hoạt động tài chính": "Lưu chuyển tiền thuần trong kỳ",
+    "Ảnh hưởng thay đổi tỷ giá đối với tiền": "Lưu chuyển tiền thuần trong kỳ",
+}
+
+_NOTE_HEADING_RE = re.compile(
+    r"(?<![\w])(?P<ref>(?:[IVXLC]{1,4}\.\d+[a-z]?|\d+\.\d+[a-z]?))\b[\s.:–-]*(?=[A-ZÀ-Ỹa-zà-ỹ])"
+)
+
+
+def _normalize_note_ref(ref: str | None) -> str | None:
+    cleaned = (ref or "").strip().rstrip(".,;:")
+    if not cleaned:
+        return None
+    return cleaned.upper() if cleaned[0].isalpha() else cleaned
+
+
+def extract_note_links(
+    chunks: list[Chunk], facts: list[FinancialFact]
+) -> list[tuple[str, str, str]]:
+    """Match facts to every chunk belonging to their referenced Note section."""
+    note_chunks: dict[str, list[str]] = {}
+    for chunk in chunks:
+        if chunk.financial_rows:
+            continue
+        ref = _normalize_note_ref(chunk.note_ref)
+        if ref:
+            note_chunks.setdefault(ref, []).append(chunk.id)
+    if not note_chunks:
+        return []
+    links: list[tuple[str, str, str]] = []
+    for fact in facts:
+        ref = _normalize_note_ref(getattr(fact, "note_ref", None))
+        if not ref:
+            continue
+        for target_chunk_id in note_chunks.get(ref, []):
+            if target_chunk_id != fact.chunk_id:
+                links.append((fact.id, target_chunk_id, ref))
+    return links
+
+
+def extract_metric_hierarchy_edges(
+    facts: list[FinancialFact],
+) -> list[tuple[str, str, str, str]]:
+    """Return (child_metric_id, parent_metric_id, child_name, parent_name) present in facts."""
+    present_ids = {f"metric:{f.metric.casefold()}" for f in facts}
+    edges: list[tuple[str, str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for child, parent in METRIC_HIERARCHY.items():
+        cid = f"metric:{child.casefold()}"
+        pid = f"metric:{parent.casefold()}"
+        if cid in present_ids and pid in present_ids and (cid, pid) not in seen:
+            seen.add((cid, pid))
+            edges.append((cid, pid, child, parent))
+    return edges
 
 
 class KnowledgeGraph:
@@ -46,6 +138,7 @@ class KnowledgeGraph:
             year=document.year,
             name=document.name,
             scope=document.scope,
+            accounting_standard=document.accounting_standard,
         )
         if document.ticker:
             company_id = f"company:{document.ticker.upper()}"
@@ -57,7 +150,11 @@ class KnowledgeGraph:
             self.graph.add_edge(document.id, period_id, relation="FOR_PERIOD")
         previous_id = None
         for chunk in chunks:
-            self.graph.add_node(chunk.id, kind="Chunk", **chunk.model_dump(exclude={"id"}))
+            self.graph.add_node(
+                chunk.id,
+                kind="Chunk",
+                **chunk.model_dump(exclude={"id", "table_cells", "chart_points"}),
+            )
             self.graph.add_edge(document.id, chunk.id, relation="MENTIONS")
             if previous_id:
                 self.graph.add_edge(previous_id, chunk.id, relation="NEXT")
@@ -69,6 +166,21 @@ class KnowledgeGraph:
             self.graph.add_edge(document.id, fact.id, relation="HAS_FACT")
             self.graph.add_edge(fact.id, metric_id, relation="MEASURES")
             self.graph.add_edge(fact.id, fact.chunk_id, relation="SUPPORTED_BY")
+        for fact_id, note_chunk_id, note_ref in extract_note_links(chunks, facts):
+            if fact_id in self.graph and note_chunk_id in self.graph:
+                self.graph.add_edge(
+                    fact_id, note_chunk_id, relation="EXPLAINED_BY", note_ref=note_ref
+                )
+        for child_id, parent_id, child_name, parent_name in extract_metric_hierarchy_edges(facts):
+            if child_id not in self.graph:
+                self.graph.add_node(child_id, kind="Metric", name=child_name)
+            if parent_id not in self.graph:
+                self.graph.add_node(parent_id, kind="Metric", name=parent_name)
+            if not any(
+                edata.get("relation") == "SUB_ITEM_OF"
+                for edata in self.graph.get_edge_data(child_id, parent_id, default={}).values()
+            ):
+                self.graph.add_edge(child_id, parent_id, relation="SUB_ITEM_OF")
         self.prune_orphans(save=False)
         self.save()
 
@@ -144,6 +256,7 @@ class KnowledgeGraph:
                 "ticker": attrs.get("ticker"),
                 "year": attrs.get("year"),
                 "scope": attrs.get("scope", "unknown"),
+                "accounting_standard": attrs.get("accounting_standard", "unknown"),
             }
             for node, attrs in self.graph.nodes(data=True)
             if attrs.get("kind") == "Report"
@@ -194,6 +307,10 @@ class KnowledgeGraph:
         raw_value: str | None = None,
         quality: str | None = None,
         recognition_note: str | None = None,
+        suggested_value: float | None = None,
+        suggested_raw_value: str | None = None,
+        suggestion_note: str | None = None,
+        clear_suggestion: bool = False,
     ) -> FinancialFact | None:
         attrs = self.graph.nodes.get(fact_id)
         if not attrs or attrs.get("kind") != "Fact":
@@ -206,6 +323,17 @@ class KnowledgeGraph:
             attrs["quality"] = quality
         if recognition_note is not None:
             attrs["recognition_note"] = recognition_note
+        if clear_suggestion or (quality == "verified" and suggested_value is None):
+            attrs["suggested_value"] = None
+            attrs["suggested_raw_value"] = None
+            attrs["suggestion_note"] = None
+        else:
+            if suggested_value is not None:
+                attrs["suggested_value"] = float(suggested_value)
+            if suggested_raw_value is not None:
+                attrs["suggested_raw_value"] = suggested_raw_value
+            if suggestion_note is not None:
+                attrs["suggestion_note"] = suggestion_note
         self.save()
         return FinancialFact(id=fact_id, **{k: v for k, v in attrs.items() if k != "kind"})
 
@@ -220,7 +348,12 @@ class KnowledgeGraph:
             self.save()
 
     def metric_boost_chunks(
-        self, query_words: set[str], document_id: str | None = None
+        self,
+        query_words: set[str],
+        document_id: str | None = None,
+        *,
+        include_notes: bool = True,
+        include_subitems: bool = False,
     ) -> dict[str, float]:
         from .financial_tables import fold
 
@@ -232,12 +365,80 @@ class KnowledgeGraph:
             match = len(words & query_words) / max(len(words), 1)
             if match < 0.6:
                 continue
+            self._boost_metric_node(
+                node, match, boosts, document_id=document_id, include_notes=include_notes, scale=1.0
+            )
+            if include_subitems:
+                for child in self.graph.predecessors(node):
+                    if self.graph.nodes[child].get("kind") != "Metric":
+                        continue
+                    if any(
+                        edata.get("relation") == "SUB_ITEM_OF"
+                        for edata in self.graph.get_edge_data(child, node, default={}).values()
+                    ):
+                        self._boost_metric_node(
+                            child,
+                            match,
+                            boosts,
+                            document_id=document_id,
+                            include_notes=include_notes,
+                            scale=0.7,
+                        )
+        return boosts
+
+    def _boost_metric_node(
+        self,
+        metric_node: str,
+        match: float,
+        boosts: dict[str, float],
+        *,
+        document_id: str | None,
+        include_notes: bool,
+        scale: float,
+    ) -> None:
+        for fact in self.graph.predecessors(metric_node):
+            if self.graph.nodes[fact].get("kind") != "Fact":
+                continue
+            if document_id and self.graph.nodes[fact].get("document_id") != document_id:
+                continue
+            for target in self.graph.successors(fact):
+                if self.graph.nodes[target].get("kind") != "Chunk":
+                    continue
+                rels = {
+                    edata.get("relation")
+                    for edata in self.graph.get_edge_data(fact, target, default={}).values()
+                }
+                if "SUPPORTED_BY" in rels:
+                    boosts[target] = boosts.get(target, 0.0) + 0.35 * match * scale
+                if include_notes and "EXPLAINED_BY" in rels:
+                    boosts[target] = boosts.get(target, 0.0) + 0.45 * match * scale
+
+    def note_boost_chunks(
+        self, query_words: set[str], document_id: str | None = None
+    ) -> dict[str, float]:
+        from .financial_tables import fold
+
+        boosts: dict[str, float] = {}
+        for node, attrs in self.graph.nodes(data=True):
+            if attrs.get("kind") != "Metric":
+                continue
+            words = set(fold(attrs["name"]).split())
+            match = len(words & query_words) / max(len(words), 1)
+            if match < 0.5:
+                continue
             for fact in self.graph.predecessors(node):
+                if self.graph.nodes[fact].get("kind") != "Fact":
+                    continue
                 if document_id and self.graph.nodes[fact].get("document_id") != document_id:
                     continue
                 for target in self.graph.successors(fact):
-                    if self.graph.nodes[target].get("kind") == "Chunk":
-                        boosts[target] = boosts.get(target, 0.0) + 0.35 * match
+                    if self.graph.nodes[target].get("kind") != "Chunk":
+                        continue
+                    if any(
+                        edata.get("relation") == "EXPLAINED_BY"
+                        for edata in self.graph.get_edge_data(fact, target, default={}).values()
+                    ):
+                        boosts[target] = boosts.get(target, 0.0) + 0.45 * match
         return boosts
 
     def export_document(self, document_id: str, limit: int = 250) -> dict[str, Any] | None:

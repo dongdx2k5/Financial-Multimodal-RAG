@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 from pathlib import Path
 from threading import RLock
@@ -14,6 +15,58 @@ from .sqlite_store import FinancialSQLiteStore
 from .storage import atomic_json
 
 
+def _focus_evidence_text(question: str, text: str, max_chars: int = 650) -> str:
+    """Keep the most relevant lines of a long evidence chunk to sharpen LLM synthesis."""
+    cleaned = (text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    from .answers import expand_query
+    from .extraction import is_noise_metric
+    from .financial_tables import fold
+    from .retrieval import _bilingual_expand
+
+    query_tokens = {
+        tok
+        for tok in re.findall(r"\w+", fold(_bilingual_expand(expand_query(question))))
+        if len(tok) >= 2
+    }
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if len(lines) <= 2:
+        return cleaned[:max_chars]
+
+    scored: list[tuple[int, int, str]] = []
+    for idx, line in enumerate(lines):
+        if is_noise_metric(line):
+            continue
+        folded_line = fold(line)
+        line_tokens = set(re.findall(r"\w+", folded_line))
+        overlap = len(query_tokens & line_tokens)
+        has_num = 1 if re.search(r"\d", line) else 0
+        is_header = 1 if idx == 0 or line.startswith("|") else 0
+        scored.append((overlap * 4 + has_num + is_header, idx, line))
+
+    if not scored:
+        return cleaned[:max_chars]
+
+    top = sorted(scored, key=lambda item: (-item[0], item[1]))
+    chosen_indices: set[int] = set()
+    budget = 0
+    for _, idx, line in top:
+        if budget + len(line) + 1 > max_chars and chosen_indices:
+            continue
+        chosen_indices.add(idx)
+        budget += len(line) + 1
+        if (
+            idx > 0
+            and idx - 1 not in chosen_indices
+            and not is_noise_metric(lines[idx - 1])
+            and budget + len(lines[idx - 1]) + 1 <= max_chars
+        ):
+            chosen_indices.add(idx - 1)
+            budget += len(lines[idx - 1]) + 1
+    return "\n".join(lines[i] for i in sorted(chosen_indices)) or cleaned[:max_chars]
+
+
 class FinancialRAGService:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -22,7 +75,9 @@ class FinancialRAGService:
         if settings.storage_backend == "postgres":
             from .postgres_store import FinancialPostgresStore
 
-            self.store = FinancialPostgresStore(settings.postgres_dsn)
+            self.store = FinancialPostgresStore(
+                settings.postgres_dsn, embedding_dim=settings.embedding_dim
+            )
         else:
             self.store = FinancialSQLiteStore(settings.index_dir / "financial.db")
         if settings.graph_backend == "neo4j":
@@ -54,6 +109,7 @@ class FinancialRAGService:
             detector_path=settings.ocr_detector_path,
             table_backend=settings.table_backend,
             table_model_path=settings.table_model_path,
+            table_cell_ocr_fallback=settings.table_cell_ocr_fallback,
             layout_backend=settings.layout_backend,
             layout_model_path=settings.layout_model_path,
             layout_format=settings.layout_format,
@@ -84,6 +140,10 @@ class FinancialRAGService:
         # Heavy PDF/OCR/layout extraction runs without holding self.lock so API reads stay responsive.
         document = self.loader.load(path, ticker=ticker, year=year, progress=progress)
         document.name = original_name
+        if document.accounting_standard not in {"tt99", "tt200"}:
+            from .financial_tables import detect_accounting_standard
+
+            document.accounting_standard = detect_accounting_standard(document)
         chunks = self.chunker.split(document)
         warnings = [w for page in document.pages for w in page.warnings]
         if not chunks:
@@ -105,7 +165,19 @@ class FinancialRAGService:
         facts = [fact for chunk in chunks for fact in self.extractor.extract(chunk)]
         from .quality import check_facts
 
-        checks = check_facts(facts)
+        checks = check_facts(facts, accounting_standard=document.accounting_standard)
+        vlm_suggestions: dict[str, dict] = {}
+        if (
+            self.settings.colab_vlm_recovery_enabled
+            and self.settings.colab_gpu_url
+            and path.suffix.lower() == ".pdf"
+        ):
+            from .ocr_recovery import suggest_vlm_recovery_for_failed_checks
+
+            vlm_suggestions, rec_warnings = suggest_vlm_recovery_for_failed_checks(
+                path, facts, checks, self.settings
+            )
+            warnings.extend(rec_warnings)
         embedding_rows: list[tuple[str, str, list[float]]] = []
         if self.settings.colab_embeddings_enabled and self.settings.colab_gpu_url and chunks:
             from .colab_client import ColabGPUError, embed_texts
@@ -155,6 +227,7 @@ class FinancialRAGService:
             "tables_exported": len(exported_tables),
             "charts": sum(len(p.chart_results) for p in document.pages),
             "embeddings": len(embedding_rows),
+            "vlm_suggestions": len(vlm_suggestions),
         }
         meta_path = self.settings.data_dir / "processed" / "reports" / f"{document.id}.json"
         meta_path.parent.mkdir(parents=True, exist_ok=True)
@@ -184,9 +257,11 @@ class FinancialRAGService:
             "statement_rows": metadata["statement_rows"],
             "checks": checks,
             "scope": document.scope,
+            "accounting_standard": document.accounting_standard,
             "ocr_engines": metadata["ocr_engines"],
             "structured_tables": metadata["structured_tables"],
             "tables_exported": metadata["tables_exported"],
+            "vlm_suggestions": metadata["vlm_suggestions"],
         }
 
     def close(self) -> None:
@@ -227,6 +302,7 @@ class FinancialRAGService:
         raw_value: str | None = None,
         quality: str | None = None,
         recognition_note: str | None = None,
+        clear_suggestion: bool = False,
     ) -> dict | None:
         with self.lock:
             effective_raw = raw_value if raw_value is not None else (
@@ -238,6 +314,7 @@ class FinancialRAGService:
                 raw_value=effective_raw,
                 quality=quality,
                 recognition_note=recognition_note,
+                clear_suggestion=clear_suggestion,
             )
             graph_updated = self.graph.update_fact(
                 fact_id,
@@ -245,6 +322,7 @@ class FinancialRAGService:
                 raw_value=effective_raw,
                 quality=quality,
                 recognition_note=recognition_note,
+                clear_suggestion=clear_suggestion,
             )
             if updated is None:
                 updated = graph_updated
@@ -258,8 +336,11 @@ class FinancialRAGService:
                 doc_facts = self.store.load_facts(doc_id)
                 if not doc_facts:
                     doc_facts = self.graph.get_facts(doc_id)
+                doc_meta = self.store.get_document_metadata(doc_id) or self.graph.get_report(doc_id) or {}
                 prior_verified = {f.id for f in doc_facts if f.quality == "verified"}
-                checks = check_facts(doc_facts)
+                checks = check_facts(
+                    doc_facts, accounting_standard=doc_meta.get("accounting_standard")
+                )
                 quality_updates: dict[str, str] = {}
                 for item in doc_facts:
                     if item.id in prior_verified and item.quality != "needs_review":
@@ -278,6 +359,50 @@ class FinancialRAGService:
                     atomic_json(meta_path, meta)
             return {"fact": updated.model_dump(), "checks": checks}
 
+    def recover_failed_facts_with_vlm(self, document_id: str) -> dict | None:
+        with self.lock:
+            meta = self.store.get_document_metadata(document_id) or self.graph.get_report(
+                document_id
+            )
+            if meta is None:
+                return None
+            if not self.settings.colab_gpu_url:
+                raise ValueError("Chưa cấu hình COLAB_GPU_URL để chạy VLM recovery.")
+            source_path = Path(meta["source"]) if meta.get("source") else None
+            if not source_path or not source_path.is_file() or source_path.suffix.lower() != ".pdf":
+                raise ValueError("Không tìm thấy file PDF gốc của báo cáo để cắt vùng VLM.")
+            doc_facts = self.store.load_facts(document_id) or self.graph.get_facts(document_id)
+            doc_std = meta.get("accounting_standard")
+
+        from .ocr_recovery import suggest_vlm_recovery_for_failed_checks
+        from .quality import check_facts
+
+        checks = check_facts(doc_facts, accounting_standard=doc_std)
+        suggestions, rec_warnings = suggest_vlm_recovery_for_failed_checks(
+            source_path, doc_facts, checks, self.settings
+        )
+        with self.lock:
+            for fact_id, payload in suggestions.items():
+                self.store.update_fact(
+                    fact_id,
+                    suggested_value=payload["suggested_value"],
+                    suggested_raw_value=payload["suggested_raw_value"],
+                    suggestion_note=payload["suggestion_note"],
+                )
+                self.graph.update_fact(
+                    fact_id,
+                    suggested_value=payload["suggested_value"],
+                    suggested_raw_value=payload["suggested_raw_value"],
+                    suggestion_note=payload["suggestion_note"],
+                )
+        return {
+            "document_id": document_id,
+            "suggestions_count": len(suggestions),
+            "suggestions": suggestions,
+            "checks": checks,
+            "warnings": rec_warnings,
+        }
+
     def compare_documents(
         self,
         left_document_id: str,
@@ -286,18 +411,64 @@ class FinancialRAGService:
         metric_code: str,
         operation: str = "difference",
         period_label: str | None = None,
+        canonical_metric: str | None = None,
     ) -> dict:
         with self.lock:
-            def pick_fact(doc_id: str) -> FinancialFact:
-                facts = self.store.get_facts_by_code(doc_id, statement, metric_code)
+            from .financial_tables import infer_standard_from_facts, resolve_code_for_standard
+
+            def doc_standard(doc_id: str) -> str:
+                meta = self.store.get_document_metadata(doc_id) or self.graph.get_report(doc_id) or {}
+                std = meta.get("accounting_standard")
+                if std in {"tt99", "tt200"}:
+                    return std
+                all_doc_facts = self.store.load_facts(doc_id) or self.graph.get_facts(doc_id)
+                return infer_standard_from_facts(all_doc_facts)
+
+            left_std = doc_standard(left_document_id)
+            right_std = doc_standard(right_document_id)
+            if canonical_metric:
+                left_pair = resolve_code_for_standard(
+                    statement, metric_code, left_std, canonical_metric=canonical_metric
+                )
+                right_pair = resolve_code_for_standard(
+                    statement, metric_code, right_std, canonical_metric=canonical_metric
+                )
+            elif (
+                left_std != right_std
+                and left_std in {"tt99", "tt200"}
+                and right_std in {"tt99", "tt200"}
+            ):
+                left_pair = resolve_code_for_standard(
+                    statement, metric_code, left_std, source_standard=left_std
+                )
+                right_pair = resolve_code_for_standard(
+                    statement, metric_code, right_std, source_standard=left_std
+                )
+            else:
+                left_pair = (statement, metric_code)
+                right_pair = (statement, metric_code)
+
+            if left_pair is None:
+                raise ValueError(
+                    f"Chỉ tiêu không tồn tại trong chuẩn {left_std} của báo cáo {left_document_id}."
+                )
+            if right_pair is None:
+                raise ValueError(
+                    f"Chỉ tiêu không tồn tại trong chuẩn {right_std} của báo cáo {right_document_id}."
+                )
+
+            def pick_fact(doc_id: str, target_stmt: str, target_code: str) -> FinancialFact:
+                facts = self.store.get_facts_by_code(doc_id, target_stmt, target_code)
                 if not facts:
                     facts = self.graph.get_facts(
-                        doc_id, statement=statement, metric_code=metric_code
+                        doc_id, statement=target_stmt, metric_code=target_code
                     )
                 if period_label:
                     facts = [f for f in facts if f.period_label == period_label]
                 if not facts:
-                    raise ValueError(f"Thiếu chỉ tiêu {statement}.{metric_code} ở báo cáo {doc_id}.")
+                    raise ValueError(
+                        f"Thiếu chỉ tiêu {target_stmt}.{target_code} ở báo cáo {doc_id}."
+                    )
                 facts.sort(key=lambda f: f.period_label or "", reverse=True)
                 target_period = facts[0].period_label
                 same_period = [f for f in facts if f.period_label == target_period]
@@ -305,8 +476,8 @@ class FinancialRAGService:
                     raise ValueError(f"Có nhiều số liệu trùng kỳ tại báo cáo {doc_id}.")
                 return same_period[0]
 
-            left = pick_fact(left_document_id)
-            right = pick_fact(right_document_id)
+            left = pick_fact(left_document_id, *left_pair)
+            right = pick_fact(right_document_id, *right_pair)
             if operation in {"growth", "difference"} and left.period_label == right.period_label:
                 # Cross-report comparison at the same period computes difference safely via ratio/diff.
                 from decimal import Decimal
@@ -345,6 +516,20 @@ class FinancialRAGService:
         use_llm: bool = False,
     ) -> AskResponse:
         warnings: list[str] = []
+        target_k = top_k or self.settings.retrieval_top_k
+        backend_name = getattr(self.store, "backend_name", "sqlite_fts5")
+        lexical_label = (
+            "PostgreSQL FTS (unaccent)"
+            if backend_name == "postgres_pgvector"
+            else "SQLite FTS5 BM25"
+        )
+        graph_label = (
+            "Neo4j"
+            if getattr(self.graph, "backend_name", "networkx") == "neo4j"
+            else "Knowledge Graph"
+        )
+        evidence = []
+        needs_remote_dense = False
         with self.lock:
             from .answers import INTENTS, answer_from_intent_payload, factual_answer
             from .financial_tables import fold
@@ -395,9 +580,33 @@ class FinancialRAGService:
                     else "Dừng trả lời vì chưa vượt qua điều kiện kiểm tra.",
                 ]
                 return exact
-            evidence = self.retriever.search(
-                question, top_k or self.settings.retrieval_top_k, document_id
+            has_vector_store = hasattr(self.store, "search_embeddings")
+            needs_remote_dense = bool(
+                self.settings.colab_embeddings_enabled
+                and self.settings.colab_gpu_url
+                and (self.retriever.embeddings or has_vector_store)
             )
+            if not needs_remote_dense:
+                evidence = self.retriever.search(question, target_k, document_id)
+
+        if needs_remote_dense:
+            precomputed_vec: list[float] | None = None
+            try:
+                from .colab_client import ColabGPUError, embed_texts
+
+                q_vecs = embed_texts(self.settings, [question])
+                if q_vecs:
+                    precomputed_vec = q_vecs[0]
+            except ColabGPUError:
+                precomputed_vec = None
+            with self.lock:
+                evidence = self.retriever.search(
+                    question,
+                    target_k,
+                    document_id,
+                    enable_dense=precomputed_vec is not None,
+                    dense_query_vector=precomputed_vec,
+                )
 
         if not evidence:
             if use_llm and not self.settings.colab_gpu_url:
@@ -453,13 +662,32 @@ class FinancialRAGService:
                     warnings.append(f"Colab intent parser không khả dụng: {exc}")
 
             evidence_text = "\n\n".join(
-                f"[{i}] Trang {item.page}: {item.text}" for i, item in enumerate(evidence, 1)
+                f"[{i}] Trang {item.page}: {_focus_evidence_text(question, item.text)}"
+                for i, item in enumerate(evidence, 1)
             )
             try:
                 synth_answer, model_name, elapsed = colab_client.synthesize(
                     self.settings, question, evidence_text
                 )
                 validation_err = colab_client.validate_output(synth_answer, evidence, question)
+                if (
+                    validation_err
+                    and "thiếu trích dẫn hợp lệ" in validation_err
+                    and synth_answer.strip()
+                ):
+                    repair_question = (
+                        f"{question}\n"
+                        "(Yêu cầu bắt buộc: chỉ giữ các ý khớp bằng chứng và gắn mã [1], [2]... "
+                        "vào cuối mỗi dòng.)"
+                    )
+                    retry_answer, retry_model, retry_elapsed = colab_client.synthesize(
+                        self.settings, repair_question, evidence_text
+                    )
+                    if colab_client.validate_output(retry_answer, evidence, question) is None:
+                        synth_answer = retry_answer
+                        model_name = retry_model or model_name
+                        elapsed = (elapsed or 0.0) + (retry_elapsed or 0.0)
+                        validation_err = None
                 if validation_err is None:
                     return AskResponse(
                         answer=synth_answer,
@@ -471,14 +699,18 @@ class FinancialRAGService:
                         answer_status="answered",
                         reason_code="colab_grounded_synthesis",
                         steps=[
-                            "Truy xuất bằng chứng bằng TF-IDF + SQLite FTS5 BM25 + Knowledge Graph.",
+                            f"Truy xuất bằng chứng bằng TF-IDF + {lexical_label} + {graph_label}.",
                             "Tổng hợp giải thích qua Colab GPU API kèm trích dẫn [1]..[n].",
                             "Kiểm tra hậu kiểm số liệu và trích dẫn cục bộ (validate_output).",
                         ],
                     )
                 warnings.append(validation_err)
             except colab_client.ColabGPUError as exc:
-                warnings.append(f"Colab GPU không khả dụng ({exc}); trả về bằng chứng gốc.")
+                msg = str(exc)
+                if "bằng chứng gốc" in msg.lower():
+                    warnings.append(msg)
+                else:
+                    warnings.append(f"Colab GPU không khả dụng ({msg}); trả về bằng chứng gốc.")
         elif use_llm:
             warnings.append(
                 "Đã bỏ qua use_llm: chưa cấu hình COLAB_GPU_URL, hệ thống chỉ dùng quy tắc và bằng chứng cục bộ."
@@ -502,7 +734,7 @@ class FinancialRAGService:
             reason_code="unsupported_question",
             steps=[
                 "Chỉ tìm trong báo cáo: " + str(document_id),
-                "Xếp hạng bằng TF-IDF, SQLite FTS5 BM25 và quy tắc cộng điểm từ graph.",
+                f"Xếp hạng bằng TF-IDF, {lexical_label} và quy tắc cộng điểm từ {graph_label}.",
                 "Trích lại nội dung chunk; không tự suy luận hoặc sinh thêm câu trả lời.",
                 "Điểm tìm kiếm không phải xác suất câu trả lời đúng.",
             ],

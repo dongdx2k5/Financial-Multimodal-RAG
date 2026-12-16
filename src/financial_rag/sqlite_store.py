@@ -52,6 +52,7 @@ class FinancialSQLiteStore:
                     year INTEGER,
                     scope TEXT DEFAULT 'unknown',
                     reporting_period TEXT,
+                    accounting_standard TEXT DEFAULT 'unknown',
                     metadata_json TEXT,
                     created_at TEXT NOT NULL
                 );
@@ -73,6 +74,8 @@ class FinancialSQLiteStore:
                     table_structure_engine TEXT,
                     table_cells_json TEXT,
                     financial_rows_json TEXT,
+                    chart_points_json TEXT,
+                    accounting_standard TEXT DEFAULT 'unknown',
                     FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
                 );
 
@@ -107,6 +110,11 @@ class FinancialSQLiteStore:
                     confidence REAL NOT NULL,
                     quality TEXT DEFAULT 'unverified',
                     recognition_note TEXT,
+                    note_ref TEXT,
+                    accounting_standard TEXT DEFAULT 'unknown',
+                    suggested_value REAL,
+                    suggested_raw_value TEXT,
+                    suggestion_note TEXT,
                     page INTEGER NOT NULL,
                     FOREIGN KEY (chunk_id) REFERENCES chunks(id) ON DELETE CASCADE
                 );
@@ -140,6 +148,13 @@ class FinancialSQLiteStore:
                 """)
                 self._ensure_columns(
                     conn,
+                    "documents",
+                    {
+                        "accounting_standard": "TEXT DEFAULT 'unknown'",
+                    },
+                )
+                self._ensure_columns(
+                    conn,
                     "chunks",
                     {
                         "source": "TEXT DEFAULT ''",
@@ -148,6 +163,8 @@ class FinancialSQLiteStore:
                         "table_unit": "TEXT",
                         "table_structure_engine": "TEXT",
                         "table_cells_json": "TEXT",
+                        "chart_points_json": "TEXT",
+                        "accounting_standard": "TEXT DEFAULT 'unknown'",
                     },
                 )
                 self._ensure_columns(
@@ -158,6 +175,11 @@ class FinancialSQLiteStore:
                         "bbox_json": "TEXT",
                         "extraction_method": "TEXT DEFAULT 'text'",
                         "recognition_note": "TEXT",
+                        "note_ref": "TEXT",
+                        "accounting_standard": "TEXT DEFAULT 'unknown'",
+                        "suggested_value": "REAL",
+                        "suggested_raw_value": "TEXT",
+                        "suggestion_note": "TEXT",
                     },
                 )
 
@@ -173,8 +195,11 @@ class FinancialSQLiteStore:
         with self._connection() as conn:
             conn.execute(
                 """
-                INSERT INTO documents (id, source, name, ticker, year, scope, reporting_period, metadata_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO documents (
+                    id, source, name, ticker, year, scope, reporting_period,
+                    accounting_standard, metadata_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     source=excluded.source,
                     name=excluded.name,
@@ -182,6 +207,7 @@ class FinancialSQLiteStore:
                     year=excluded.year,
                     scope=excluded.scope,
                     reporting_period=excluded.reporting_period,
+                    accounting_standard=excluded.accounting_standard,
                     metadata_json=excluded.metadata_json,
                     created_at=excluded.created_at
                 """,
@@ -193,6 +219,7 @@ class FinancialSQLiteStore:
                     doc.year,
                     doc.scope,
                     doc.reporting_period,
+                    doc.accounting_standard,
                     json.dumps(metadata or {}, ensure_ascii=False),
                     now,
                 ),
@@ -209,8 +236,8 @@ class FinancialSQLiteStore:
             for doc_id, sample in doc_stubs.items():
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO documents (id, source, name, ticker, year, scope, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT OR IGNORE INTO documents (id, source, name, ticker, year, scope, accounting_standard, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         doc_id,
@@ -219,6 +246,7 @@ class FinancialSQLiteStore:
                         sample.ticker,
                         sample.year,
                         sample.scope,
+                        sample.accounting_standard,
                         now,
                     ),
                 )
@@ -245,6 +273,8 @@ class FinancialSQLiteStore:
                     if c.table_cells
                     else None,
                     json.dumps(c.financial_rows, ensure_ascii=False) if c.financial_rows else None,
+                    json.dumps(c.chart_points, ensure_ascii=False) if c.chart_points else None,
+                    c.accounting_standard,
                 )
                 for c in chunks
             ]
@@ -253,9 +283,10 @@ class FinancialSQLiteStore:
                 INSERT INTO chunks (
                     id, document_id, source, page, text, ticker, year, scope, bbox_json,
                     extraction_method, ocr_engine, table_json, table_unit,
-                    table_structure_engine, table_cells_json, financial_rows_json
+                    table_structure_engine, table_cells_json, financial_rows_json,
+                    chart_points_json, accounting_standard
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 chunk_records,
             )
@@ -299,6 +330,11 @@ class FinancialSQLiteStore:
                     f.confidence,
                     f.quality,
                     f.recognition_note,
+                    f.note_ref,
+                    f.accounting_standard,
+                    f.suggested_value,
+                    f.suggested_raw_value,
+                    f.suggestion_note,
                     f.page,
                 )
                 for f in facts
@@ -309,9 +345,10 @@ class FinancialSQLiteStore:
                     id, document_id, chunk_id, source, ticker, metric, metric_code,
                     value, raw_value, unit, period, period_label, period_kind,
                     scope, statement, bbox_json, extraction_method, confidence,
-                    quality, recognition_note, page
+                    quality, recognition_note, note_ref, accounting_standard,
+                    suggested_value, suggested_raw_value, suggestion_note, page
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 fact_records,
             )
@@ -361,6 +398,10 @@ class FinancialSQLiteStore:
                         table_structure_engine=row["table_structure_engine"],
                         table_cells=[TableCell.model_validate(item) for item in cells_raw],
                         ocr_engine=row["ocr_engine"],
+                        chart_points=json.loads(row["chart_points_json"])
+                        if row["chart_points_json"]
+                        else [],
+                        accounting_standard=row["accounting_standard"] or "unknown",
                     )
                 )
             return result
@@ -370,6 +411,7 @@ class FinancialSQLiteStore:
         data = dict(row)
         bbox_raw = data.pop("bbox_json", None)
         data["bbox"] = json.loads(bbox_raw) if bbox_raw else None
+        data["accounting_standard"] = data.get("accounting_standard") or "unknown"
         return FinancialFact.model_validate(data)
 
     def load_facts(self, document_id: str | None = None) -> list[FinancialFact]:
@@ -391,6 +433,10 @@ class FinancialSQLiteStore:
         raw_value: str | None = None,
         quality: str | None = None,
         recognition_note: str | None = None,
+        suggested_value: float | None = None,
+        suggested_raw_value: str | None = None,
+        suggestion_note: str | None = None,
+        clear_suggestion: bool = False,
     ) -> FinancialFact | None:
         with self._connection() as conn:
             row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
@@ -400,13 +446,40 @@ class FinancialSQLiteStore:
             new_raw = raw_value if raw_value is not None else row["raw_value"]
             new_quality = quality if quality is not None else row["quality"]
             new_note = recognition_note if recognition_note is not None else row["recognition_note"]
+            should_clear = clear_suggestion or (quality == "verified" and suggested_value is None)
+            if should_clear:
+                new_sug_val = None
+                new_sug_raw = None
+                new_sug_note = None
+            else:
+                new_sug_val = (
+                    float(suggested_value) if suggested_value is not None else row["suggested_value"]
+                )
+                new_sug_raw = (
+                    suggested_raw_value
+                    if suggested_raw_value is not None
+                    else row["suggested_raw_value"]
+                )
+                new_sug_note = (
+                    suggestion_note if suggestion_note is not None else row["suggestion_note"]
+                )
             conn.execute(
                 """
                 UPDATE facts
-                SET value = ?, raw_value = ?, quality = ?, recognition_note = ?
+                SET value = ?, raw_value = ?, quality = ?, recognition_note = ?,
+                    suggested_value = ?, suggested_raw_value = ?, suggestion_note = ?
                 WHERE id = ?
                 """,
-                (new_value, new_raw, new_quality, new_note, fact_id),
+                (
+                    new_value,
+                    new_raw,
+                    new_quality,
+                    new_note,
+                    new_sug_val,
+                    new_sug_raw,
+                    new_sug_note,
+                    fact_id,
+                ),
             )
             updated = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
             return self._row_to_fact(updated) if updated else None
@@ -425,6 +498,7 @@ class FinancialSQLiteStore:
                 "year": row["year"],
                 "scope": row["scope"],
                 "reporting_period": row["reporting_period"],
+                "accounting_standard": row["accounting_standard"] or meta.get("accounting_standard") or "unknown",
                 **meta,
             }
 

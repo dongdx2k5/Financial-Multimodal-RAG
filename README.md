@@ -1,8 +1,8 @@
 # Multimodal RAG Financial
 
 Ứng dụng đọc hiểu báo cáo tài chính tiếng Việt theo kiến trúc **Hybrid Local + Google Colab GPU**:
-- **Chạy trên máy Local**: Giao diện Split-Pane Web UI, lưu trữ `SQLite + FTS5`, Knowledge Graph (`NetworkX`), kiểm tra công thức kế toán Thông tư 200 và tính toán `Decimal` tất định.
-- **Chạy trên Google Colab T4+ (tùy chọn)**: Chỉ gọi API suy luận GPU trên Colab (`scripts/colab_gpu_server.py` + `colab_gpu_worker.ipynb`) cho các tác vụ nặng: VLM đọc biểu đồ ảnh (`Qwen2.5-VL`), tổng hợp thuyết minh có trích dẫn, phân tích câu hỏi tự nhiên và GPU OCR/Embeddings. **Không dùng Ollama local.**
+- **Chạy trên máy Local**: Giao diện Split-Pane Web UI (kèm bảng số liệu, bảng cấu trúc trích xuất, duyệt đề xuất VLM 1 chạm & tô sáng `bbox` cấp ô/dòng trên PDF), lưu trữ `SQLite + FTS5` hoặc `PostgreSQL + pgvector (HNSW)`, Knowledge Graph `NetworkX` hoặc `Neo4j`, kiểm tra đẳng thức kế toán kép **Thông tư 200/2014 & Thông tư 99/2025**, và bộ tính toán `Decimal` tất định.
+- **Chạy trên Google Colab T4+ (tùy chọn)**: API suy luận GPU (`scripts/colab_gpu_server.py` + `colab_gpu_worker.ipynb`) chạy **`PaddleOCR-VL-1.8`** (thuần PyTorch `transformers`, fallback `SLANet_plus`) bóc bảng kết hợp `DocLayout-YOLO` + `RapidOCR` + `VietOCR`, VLM **`Qwen2.5-VL-3B-Instruct`** 4-bit (đọc biểu đồ ảnh, đối chiếu dòng lỗi VLM recovery, phân tích ý định, tổng hợp thuyết minh có trích dẫn) và Dense Embeddings **`BAAI/bge-m3`** FP16. **Không dùng Ollama local.**
 
 Đây là MVP phục vụ nghiên cứu và hỗ trợ đọc báo cáo, không phải công cụ kiểm toán
 hay tư vấn đầu tư. Luôn đối chiếu số liệu quan trọng với PDF gốc.
@@ -28,40 +28,36 @@ hay tư vấn đầu tư. Luôn đối chiếu số liệu quan trọng với PD
 | Nhóm | Đã triển khai |
 |---|---|
 | Tài liệu | Upload PDF, TXT, HTML/HTM, MD; giới hạn upload 50 MiB; giữ bản sao tài liệu gốc |
-| PDF scan | OCR tiếng Việt/Anh, cache theo trang, trích dòng bảng theo tọa độ và phục hồi mã dòng lỗi |
-| Số liệu | Chỉ tiêu, giá trị, đơn vị, kỳ, phạm vi riêng/hợp nhất, trang và vùng bằng chứng |
-| Kiểm tra | Công thức kế toán, đối chiếu số dư tiền, cảnh báo dữ liệu thiếu/không khớp |
-| Tổng quan | Doanh thu, lợi nhuận, tài sản, vốn chủ sở hữu, dòng tiền, tiền cuối kỳ; tăng trưởng và biên lợi nhuận khi đủ dữ liệu |
-| Hỏi đáp | Facts + calculator + mẫu trả lời; TF-IDF/graph trả đoạn liên quan khi chưa có luật đủ để trả lời |
-| Truy nguồn | Mở PDF/trang/vùng nguồn; xem quan hệ Metric → Fact → Chunk; xuất phân tích JSON |
+| PDF scan | OCR tiếng Việt/Anh (`Tesseract`, `VietOCR` hoặc Colab GPU `DocLayout-YOLO + PaddleOCR-VL-1.8 / SLANet_plus`), cell-level fallback cho ô gộp cột, cache theo trang & nối bảng đa trang |
+| Số liệu | Chỉ tiêu, giá trị, đơn vị (`VND`, `đồng`, `nghìn/triệu/tỷ đồng`), kỳ, phạm vi riêng/hợp nhất, chuẩn `TT99`/`TT200`, trang và tọa độ `bbox` từng dòng/ô |
+| Kiểm tra | Bộ luật kép `TT99` (gồm mã `21` tùy chọn) & `TT200`, đối chiếu chéo LCTT–CĐKT, Targeted VLM Recovery gợi ý sửa dòng lệch để duyệt tay |
+| Tổng quan | Doanh thu, lợi nhuận, tài sản (`270`/`280`), vốn chủ sở hữu, chi phí tài chính/lãi vay, dòng tiền, tiền cuối kỳ, so sánh liên chuẩn `/compare` |
+| Hỏi đáp | Deterministic QA + `calculator.py` `Decimal`; Hybrid Retrieval (`TF-IDF` + `FTS5`/`Postgres unaccent` + `pgvector` + Graph `EXPLAINED_BY`/`SUB_ITEM_OF`); Colab VLM tổng hợp khi có nguồn & hậu kiểm số liệu |
+| Truy nguồn | Mở PDF/trang/tô cam `fact.bbox` hoặc `chunk.bbox`; bảng cấu trúc `/tables`; đồ thị `/graph`; xuất phân tích JSON |
 | Vận hành | Nạp nền, tiến độ từng trang, lịch sử tác vụ và trạng thái ứng dụng |
 
 ```text
 PDF / TXT / HTML / MD
         │
         ▼
-Đọc text, bảng / OCR nếu là ảnh scan
+Đọc text, bảng gốc / OCR nếu là ảnh scan (Local hoặc Colab GPU PaddleOCR-VL-1.8)
         │
         ▼
-Chunks + Facts + trang / tọa độ / kỳ / phạm vi
+Chunks + FinancialFacts (tự nhận diện chuẩn TT200 vs TT99, đơn vị, kỳ, bbox)
         │
-        ├── Kiểm tra công thức và chất lượng số liệu
+        ├── Kiểm tra công thức TT200/TT99 & Targeted VLM Recovery (đề xuất duyệt tay)
         ▼
-Knowledge Graph G = (V, E) + chỉ mục TF-IDF
+Storage (SQLite+FTS5 / PostgreSQL+pgvector) + Graph (NetworkX / Neo4j)
         │
         ▼
 Câu hỏi + báo cáo được chọn
-        ├── Số liệu / phép tính hỗ trợ → facts + calculator
-        └── Câu chưa có luật → retrieval → đoạn trích, ghi rõ chưa kết luận
-                              Không gọi mô hình sinh câu trả lời
+        ├── Số liệu / tỷ số / so sánh → Deterministic QA + calculator Decimal
+        ├── Có use_llm & COLAB_GPU_URL → parse_intent → Deterministic QA
+        │                                 hoặc synthesize → hậu kiểm validate_output
+        └── Chưa có luật / thiếu bằng chứng → Hybrid Retrieval (evidence_only)
 ```
 
-`V` gồm Company, Report, Period, Metric, Fact, Chunk. `E` lưu quan hệ sở hữu báo cáo,
-chỉ tiêu và bằng chứng. Graph được tạo bằng bộ trích xuất theo quy tắc/bố cục,
-**không phải do LLM tự vẽ hoặc huấn luyện GNN**. Bảng nằm trong chunk, chưa có node Table riêng.
-
-“Multimodal” ở phiên bản này là xử lý văn bản, bảng và ảnh trang qua OCR.
-**Chưa có** mô hình hiểu biểu đồ/VLM, GNN, dense embeddings hoặc Neo4j.
+`V` gồm `Company`, `Report`, `Period`, `Metric`, `Fact`, `Chunk` với các cạnh `HAS_REPORT`, `FOR_PERIOD`, `MENTIONS`, `NEXT`, `HAS_FACT`, `MEASURES`, `SUPPORTED_BY`, `EXPLAINED_BY`, `SUB_ITEM_OF`. Graph được dựng theo quy tắc xác định kết hợp bố cục và chuẩn kế toán; khi không cấu hình Colab GPU/Neo4j/Postgres, toàn bộ pipeline chạy 100% offline trên local `SQLite + NetworkX`.
 Xem [kiến trúc chi tiết và schema](docs/ARCHITECTURE.md).
 
 ## Yêu cầu môi trường
@@ -194,16 +190,18 @@ Kết quả tìm kiếm không được coi là câu trả lời đã xác minh.
 
 | Biến | Mặc định | Ý nghĩa |
 |---|---|---|
-| `COLAB_GPU_URL` | Chưa đặt | URL HTTPS tunnel của Colab GPU Worker (`colab_gpu_worker.ipynb`) |
-| `COLAB_API_TOKEN` | Chưa đặt | Bearer token xác thực khi gọi Colab GPU API |
-| `COLAB_OCR_ENABLED` | `false` | Gửi ảnh trang scan lên Colab GPU OCR |
-| `LAYOUT_BACKEND` | `none` | Phát hiện vùng bảng/biểu đồ (`none`, `heuristic`, `yolo`) |
-| `LAYOUT_MODEL_PATH` | Chưa đặt | Đường dẫn model ONNX YOLO layout (`table`/`chart`) |
-| `OCR_ENABLED` | `false` | Bật OCR cho trang scan |
-| `OCR_LANGUAGE` | `vie+eng` | Ngôn ngữ OCR cục bộ |
-| `TESSDATA_PREFIX` | Chưa đặt | Thư mục chứa các file ngôn ngữ Tesseract |
-| `TESSDATA_BEST_PREFIX` | Chưa đặt | Bộ best tùy chọn để hỗ trợ phục hồi ô số |
-| `DATA_DIR` | `<repo>/data` | Kho dữ liệu local (`financial.db`, uploads, cache) |
+| `STORAGE_BACKEND` / `POSTGRES_DSN` / `EMBEDDING_DIM` | `sqlite` | Chọn `sqlite` (`FTS5`) hoặc `postgres` (`pgvector` HNSW khi đặt `EMBEDDING_DIM`) |
+| `GRAPH_BACKEND` / `NEO4J_*` | `networkx` | Chọn `networkx` hoặc `neo4j` (`NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`, `NEO4J_DATABASE`) |
+| `COLAB_GPU_URL` / `COLAB_API_TOKEN` | Chưa đặt | URL HTTPS tunnel và Bearer token của Colab GPU Worker (`colab_gpu_worker.ipynb`) |
+| `COLAB_TIMEOUT` / `COLAB_LOCK_TIMEOUT` | `120` / `3.0` | Timeout HTTP (giây) và thời gian chờ khóa `_generation_lock` khi gọi Colab |
+| `COLAB_OCR_ENABLED` / `COLAB_OCR_WORKERS` / `COLAB_OCR_DPI` | `false` / `2` / `200` | Bật gửi trang scan lên Colab GPU OCR, số luồng prefetch và DPI render |
+| `COLAB_TABLE_PIPELINE_ENABLED` / `COLAB_TABLE_ENGINE` | `false` / `paddleocr_vl` | Bật `/v1/page/parse`; chọn `paddleocr_vl` (`PaddleOCR-VL-1.8`, fallback `slanet_plus`) hoặc `slanet_plus` |
+| `COLAB_EMBEDDINGS_ENABLED` / `COLAB_CHART_ENABLED` / `COLAB_VLM_RECOVERY_ENABLED` | `false` / `true` / `false` | Bật Dense Embeddings (`bge-m3`), đọc biểu đồ bằng VLM và đề xuất sửa lỗi OCR tự động |
+| `COLAB_CACHE_TAG` / `EXTRACT_STRUCTURED_TABLE_FACTS` | Chưa đặt / `false` | Tag bất hiệu cache OCR khi đổi model Colab; cho phép tạo `FinancialFact` từ `structured_tables` |
+| `LAYOUT_BACKEND` / `LAYOUT_FORMAT` / `LAYOUT_MODEL_PATH` | `none` / `auto` | Phát hiện vùng bảng/biểu đồ (`none`, `heuristic`, `yolo`, `colab_gpu`) |
+| `OCR_ENABLED` / `OCR_BACKEND` / `OCR_LANGUAGE` / `OCR_FALLBACK_TO_TESSERACT` | `false` / `tesseract` / `vie+eng` / `true` | Bật OCR và chọn backend cục bộ (`tesseract`, `vietocr`, `colab_gpu`) |
+| `TABLE_BACKEND` / `TABLE_MODEL_PATH` / `TABLE_CELL_OCR_FALLBACK` | `none` / — / `true` | Chọn backend nhận diện cấu trúc bảng (`none`, `slanet_plus`, `colab_gpu`) và cell fallback |
+| `DATA_DIR` / `CHUNK_SIZE` / `CHUNK_OVERLAP` / `RETRIEVAL_TOP_K` | `<repo>/data` / `900` / `120` / `5` | Thư mục lưu dữ liệu và tham số chunking / truy xuất |
 
 Nếu không cấu hình `COLAB_GPU_URL`, toàn bộ hệ thống chạy offline 100% cục bộ theo chế độ tất định.
 
@@ -220,12 +218,14 @@ Schema request/response đầy đủ nằm trong `/docs` khi server đang chạy
 | `GET /documents` | Danh sách báo cáo và ID |
 | `DELETE /documents/{id}` | Xóa báo cáo khỏi SQLite, FTS5, Graph và file upload |
 | `GET /documents/{id}/analysis` | Metadata, facts, kiểm tra chất lượng, tổng quan |
-| `PATCH /facts/{fact_id}` | Xác minh thủ công hoặc chỉnh sửa giá trị OCR sai và chạy lại kiểm tra |
-| `POST /compare` | So sánh trực tiếp một chỉ tiêu giữa hai báo cáo bằng `Decimal` |
+| `PATCH /facts/{fact_id}` | Xác minh thủ công, duyệt đề xuất VLM hoặc chỉnh sửa giá trị và chạy lại kiểm tra |
+| `POST /documents/{id}/recover-vlm` | Chạy Targeted VLM Recovery trên các dòng thuộc đẳng thức bị `fail` |
+| `GET /documents/{id}/tables` | Danh sách bảng cấu trúc đã trích xuất (`grid`, `engine`, `unit`, `warnings`) |
+| `POST /compare` | So sánh trực tiếp một chỉ tiêu giữa hai báo cáo (hỗ trợ ánh xạ chéo TT200 ↔ TT99) bằng `Decimal` |
 | `GET /documents/{id}/export` | Tải JSON phân tích, rút gọn trường đường dẫn nguồn |
 | `GET /documents/{id}/graph` | Graph theo báo cáo; `limit` tối đa 1.000 node |
 | `GET /documents/{id}/file` | Tài liệu gốc đã lưu |
-| `GET /documents/{id}/pages/{page}` | Ảnh PNG của trang PDF; `chunk_id` tùy chọn để đánh dấu nguồn |
+| `GET /documents/{id}/pages/{page}` | Ảnh PNG của trang PDF; hỗ trợ `fact_id` (tô cam cấp ô) hoặc `chunk_id` |
 | `POST /ask` | `question`, `document_id`, `top_k` (1–20); `use_llm` gọi Colab GPU nếu đã cấu hình |
 | `POST /calculate` | `operation`: `growth`, `difference`, `ratio`; hai fact ID |
 | `GET /graph` | Graph toàn kho, giới hạn mặc định 500 |
@@ -268,10 +268,12 @@ src/financial_rag/
   ingestion.py                   Đọc tài liệu, OCR, layout và chia chunks
   financial_tables.py            Trích dòng bảng theo tọa độ và nối bảng đa trang
   ocr_recovery.py                Phục hồi OCR mã dòng
+  ocr_backends.py, table_structure.py, table_facts.py, table_parsers.py  VietOCR/PP-OCRv5, SLANet_plus & parse OTSL/HTML
   layout_detector.py             Phát hiện vùng bảng/biểu đồ (Heuristic & YOLO ONNX)
-  extraction.py, models.py       Trích facts và schema dữ liệu
-  graph.py, retrieval.py         NetworkX graph và TF-IDF + FTS5 BM25 + graph retrieval
-  sqlite_store.py                Lưu trữ SQLite + FTS5 BM25 + Jobs + Human verification
+  extraction.py, models.py       Trích facts và Pydantic schemas (tùy chọn TableCell.bbox)
+  graph.py, neo4j_graph.py       Knowledge Graph (NetworkX / Neo4j)
+  retrieval.py                   Hybrid Retrieval (TF-IDF + FTS + pgvector + Graph boost)
+  sqlite_store.py, postgres_store.py  Lưu trữ SQLite FTS5 / PostgreSQL + pgvector HNSW
   chart_reader.py                Trích xuất số liệu từ vùng biểu đồ (vector & Colab VLM)
   colab_client.py                Client gọi Google Colab T4+ GPU API qua HTTPS
   answers.py, calculator.py      Hỏi số liệu tất định và phép tính Decimal
@@ -328,6 +330,13 @@ Cài extra cho bộ test; không yêu cầu API key, Ollama hoặc gọi dịch 
 
 CI GitHub Actions dùng Python 3.11 với cùng lệnh kiểm thử/lint.
 Bộ test không thay cho việc đánh giá độ chính xác trên nhiều loại báo cáo.
+
+Đánh giá retrieval ablation & bộ kịch bản QA đa báo cáo (hỗ trợ `--synthetic` 100% offline):
+
+```powershell
+.\.venv\Scripts\python.exe scripts\benchmark_retrieval_ablation.py --synthetic
+.\.venv\Scripts\python.exe scripts\evaluate_suite.py --synthetic
+```
 
 Kiểm thử tùy chọn trên dữ liệu thật đã nạp; thay `$reportId` bằng ID từ `GET /documents`:
 

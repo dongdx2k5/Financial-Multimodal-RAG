@@ -76,6 +76,87 @@ def test_hybrid_retriever_uses_store_search_embeddings(tmp_path, monkeypatch):
     assert hits and hits[0].chunk_id == "c2"
 
 
+def test_postgres_fixed_embedding_dim_creates_hnsw_and_omits_vector_dims_filter():
+    class _FakeCursor:
+        def __init__(self, rows=None):
+            self._rows = rows or []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def executemany(self, _sql, _params):
+            return None
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+    class _FakeConn:
+        def __init__(self, statements):
+            self.statements = statements
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def transaction(self):
+            return self
+
+        def cursor(self):
+            return _FakeCursor()
+
+        def execute(self, sql, params=None):
+            cleaned = " ".join(str(sql).split())
+            self.statements.append((cleaned, params))
+            if "FROM pg_attribute" in cleaned:
+                return _FakeCursor([{"typmod": 1024}])
+            return _FakeCursor()
+
+    class _FakePool:
+        def __init__(self):
+            self.statements = []
+
+        def connection(self):
+            return _FakeConn(self.statements)
+
+    # 1. Fixed embedding_dim=1024 -> vector(1024), HNSW index, no vector_dims() in search
+    pool_fixed = _FakePool()
+    store_fixed = FinancialPostgresStore(None, pool=pool_fixed, embedding_dim=1024)
+    sql_init = "\n".join(s for s, _ in pool_fixed.statements)
+    assert "embedding vector(1024) NOT NULL" in sql_init
+    assert "CREATE INDEX IF NOT EXISTS idx_embeddings_hnsw ON chunk_embeddings USING hnsw (embedding vector_cosine_ops)" in sql_init
+
+    pool_fixed.statements.clear()
+    assert store_fixed.search_embeddings([0.1, 0.2], document_id="d1") == []
+    assert pool_fixed.statements == []  # Dimension mismatch filtered in Python before hitting DB
+
+    with pytest.raises(ValueError, match="EMBEDDING_DIM=1024"):
+        store_fixed.save_embeddings([("c1", "d1", [0.1, 0.2])])
+
+    store_fixed.search_embeddings([0.1] * 1024, document_id="d1", limit=5)
+    search_sql = pool_fixed.statements[-1][0]
+    assert "vector_dims" not in search_sql
+    assert "ORDER BY embedding <=> %s::vector ASC" in search_sql
+
+    # 2. Default embedding_dim=None -> backward-compatible untyped vector + vector_dims() guard
+    pool_dyn = _FakePool()
+    store_dyn = FinancialPostgresStore(None, pool=pool_dyn)
+    sql_dyn = "\n".join(s for s, _ in pool_dyn.statements)
+    assert "embedding vector NOT NULL" in sql_dyn
+    assert "idx_embeddings_hnsw" not in sql_dyn
+
+    pool_dyn.statements.clear()
+    store_dyn.search_embeddings([0.1, 0.2, 0.3], document_id="d1", limit=5)
+    assert "vector_dims(embedding) = %s" in pool_dyn.statements[-1][0]
+
+
 @pytest.mark.skipif(
     not os.getenv("POSTGRES_TEST_DSN"),
     reason="Set POSTGRES_TEST_DSN to run live PostgreSQL + pgvector integration test.",
@@ -145,6 +226,7 @@ def test_live_postgres_store_roundtrip():
                 bbox=[10.0, 20.0, 200.0, 80.0],
                 confidence=0.95,
                 quality="unverified",
+                note_ref="V.10",
             )
         ]
         store.save_document(doc, metadata={"checks": [{"status": "pass"}]})
@@ -155,7 +237,9 @@ def test_live_postgres_store_roundtrip():
         assert store.get_document_metadata(doc_id)["checks"] == [{"status": "pass"}]
         loaded_chunks = store.load_chunks(doc_id)
         assert len(loaded_chunks) == 2 and loaded_chunks[0].table is not None
-        assert len(store.load_facts(doc_id)) == 1
+        loaded_facts = store.load_facts(doc_id)
+        assert len(loaded_facts) == 1
+        assert loaded_facts[0].note_ref == "V.10"
         assert len(store.get_facts_by_code(doc_id, "income", "10")) == 1
 
         updated = store.update_fact("pg-fact-1", value=16000.0, raw_value="16.000", quality="verified")

@@ -111,7 +111,14 @@ def test_colab_probe_and_busy_guard(monkeypatch):
     colab_client._generation_lock.acquire()
     try:
         with pytest.raises(ColabGPUError, match="đang xử lý"):
-            synthesize(Settings(colab_gpu_url="https://demo.trycloudflare.com"), "Question", "[1] Evidence")
+            synthesize(
+                Settings(
+                    colab_gpu_url="https://demo.trycloudflare.com",
+                    colab_lock_timeout=0.05,
+                ),
+                "Question",
+                "[1] Evidence",
+            )
     finally:
         colab_client._generation_lock.release()
 
@@ -312,3 +319,292 @@ def test_background_job_completed_and_persisted(client, monkeypatch):
     assert client.get("/jobs/" + job_id).json()["status"] == "complete"
     assert JobStore(api.jobs.path).get(job_id)["result"]["pages"] == 1
     assert client.get("/jobs").json()[0]["id"] == job_id
+
+
+def test_vlm_recovery_end_to_end_suggest_then_human_approve(tmp_path, client, monkeypatch):
+    import pymupdf
+
+    from financial_rag.models import Chunk, Document, FinancialFact
+    from financial_rag.quality import check_facts
+
+    pdf_path = tmp_path / "vlm_rec.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=600, height=800)
+        page.insert_text((40, 120), "Doanh thu thuan 10 100")
+        page.insert_text((40, 150), "Gia von hang ban 11 40")
+        page.insert_text((40, 180), "Loi nhuan gop 20 60")
+        pdf.save(pdf_path)
+
+    service = api.service
+    service.settings.colab_gpu_url = "https://demo.trycloudflare.com"
+    chunks = [
+        Chunk(
+            id="c10",
+            document_id="doc-vlm",
+            source=str(pdf_path),
+            page=1,
+            text="Doanh thu thuần: 2026-Q1: 100 VND",
+            financial_rows=[{"value": 100}],
+            scope="separate",
+            bbox=[30, 105, 300, 130],
+        ),
+        Chunk(
+            id="c11",
+            document_id="doc-vlm",
+            source=str(pdf_path),
+            page=1,
+            text="Giá vốn hàng bán: 2026-Q1: 40 VND",
+            financial_rows=[{"value": 40}],
+            scope="separate",
+            bbox=[30, 135, 300, 160],
+        ),
+        Chunk(
+            id="c20",
+            document_id="doc-vlm",
+            source=str(pdf_path),
+            page=1,
+            text="Lợi nhuận gộp: 2026-Q1: 50 VND",
+            financial_rows=[{"value": 50}],
+            scope="separate",
+            bbox=[30, 165, 300, 190],
+        ),
+    ]
+    facts = [
+        FinancialFact(
+            id="f10",
+            document_id="doc-vlm",
+            chunk_id="c10",
+            source=str(pdf_path),
+            page=1,
+            metric="Doanh thu thuần",
+            metric_code="10",
+            value=100,
+            raw_value="100",
+            unit="VND",
+            period=2026,
+            period_label="2026-Q1",
+            period_kind="quarter",
+            scope="separate",
+            statement="income",
+            bbox=[30, 105, 300, 130],
+            confidence=0.7,
+        ),
+        FinancialFact(
+            id="f11",
+            document_id="doc-vlm",
+            chunk_id="c11",
+            source=str(pdf_path),
+            page=1,
+            metric="Giá vốn hàng bán",
+            metric_code="11",
+            value=40,
+            raw_value="40",
+            unit="VND",
+            period=2026,
+            period_label="2026-Q1",
+            period_kind="quarter",
+            scope="separate",
+            statement="income",
+            bbox=[30, 135, 300, 160],
+            confidence=0.7,
+        ),
+        FinancialFact(
+            id="f20",
+            document_id="doc-vlm",
+            chunk_id="c20",
+            source=str(pdf_path),
+            page=1,
+            metric="Lợi nhuận gộp",
+            metric_code="20",
+            value=50,
+            raw_value="50",
+            unit="VND",
+            period=2026,
+            period_label="2026-Q1",
+            period_kind="quarter",
+            scope="separate",
+            statement="income",
+            bbox=[30, 165, 300, 190],
+            confidence=0.7,
+        ),
+    ]
+    checks = check_facts(facts, accounting_standard="tt99")
+    doc = Document(
+        id="doc-vlm",
+        source=str(pdf_path),
+        name="vlm_rec.pdf",
+        pages=[],
+        scope="separate",
+        accounting_standard="tt99",
+    )
+    service.store.save_document(doc, metadata={"checks": checks, "accounting_standard": "tt99"})
+    service.graph.add_document(doc, chunks, facts)
+    service.retriever.upsert(chunks)
+    service.store.save_facts(facts)
+
+    monkeypatch.setattr(
+        "financial_rag.colab_client.verify_table_rows_remote",
+        lambda _s, _img, *, rows, statement=None: {
+            "items": [
+                {"metric_code": "20", "period_label": "2026-Q1", "raw_value": "60", "value": 60}
+            ]
+        },
+    )
+
+    rec = client.post("/documents/doc-vlm/recover-vlm")
+    assert rec.status_code == 200
+    assert rec.json()["suggestions_count"] == 1
+
+    # Verify suggestion was saved WITHOUT mutating fact.value or quality
+    analysis_before = client.get("/documents/doc-vlm/analysis").json()
+    f20_before = next(f for f in analysis_before["facts"] if f["id"] == "f20")
+    assert f20_before["value"] == 50.0
+    assert f20_before["quality"] == "needs_review"
+    assert f20_before["suggested_value"] == 60.0
+    assert f20_before["suggested_raw_value"] == "60"
+
+    # QA must still refuse until a human explicitly approves the suggestion
+    qa_before = client.post(
+        "/ask", json={"question": "Lợi nhuận gộp quý 1/2026 là bao nhiêu?", "document_id": "doc-vlm"}
+    ).json()
+    assert qa_before["answer_status"] == "insufficient_evidence"
+
+    # Human clicks "Áp dụng & Duyệt" (PATCH /facts/{id})
+    approved = client.patch(
+        "/facts/f20",
+        json={"value": 60.0, "raw_value": "60", "quality": "verified"},
+    )
+    assert approved.status_code == 200
+    assert approved.json()["fact"]["quality"] == "verified"
+    assert approved.json()["fact"]["suggested_value"] is None
+    income_20 = [c for c in approved.json()["checks"] if c.get("target_code") == "20"]
+    assert income_20 and income_20[0]["status"] == "pass"
+
+    qa_after = client.post(
+        "/ask", json={"question": "Lợi nhuận gộp quý 1/2026 là bao nhiêu?", "document_id": "doc-vlm"}
+    ).json()
+    assert qa_after["answer_status"] == "answered"
+    assert qa_after["mode"] == "structured"
+    assert "60 VND" in qa_after["answer"]
+
+    # UI exposes one-click approval button and recovery trigger
+    js_text = client.get("/assets/dashboard.js").text
+    assert "Áp dụng & Duyệt" in js_text
+    assert "/recover-vlm" in js_text
+    assert "warn-box soft" in js_text
+    assert "Bằng chứng gốc (Colab fallback)" in js_text
+
+
+def test_colab_busy_fallback_returns_friendly_evidence_warning(client, monkeypatch):
+    from financial_rag import colab_client
+
+    service = api.service
+    service.settings.colab_gpu_url = "https://demo.trycloudflare.com"
+    service.settings.colab_lock_timeout = 0.05
+    ingest = client.post(
+        "/ingest",
+        data={"ticker": "ABC", "year": 2026},
+        files={"file": ("note.txt", b"Chinh sach ghi nhan doanh thu theo giao hang.")},
+    )
+    doc_id = ingest.json()["document_id"]
+    monkeypatch.setattr(colab_client, "parse_intent", lambda *a, **k: {})
+
+    colab_client._generation_lock.acquire()
+    try:
+        resp = client.post(
+            "/ask",
+            json={
+                "question": "Chính sách ghi nhận doanh thu như thế nào?",
+                "document_id": doc_id,
+                "use_llm": True,
+            },
+        )
+    finally:
+        colab_client._generation_lock.release()
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["mode"] == "evidence"
+    assert body["answer_status"] == "evidence_only"
+    assert any("bằng chứng gốc" in w for w in body["warnings"])
+
+
+def test_source_page_highlights_cell_fact_bbox_and_ui_exposes_tables_and_vi_parser(tmp_path, client):
+    import numpy as np
+    import pymupdf
+
+    from financial_rag.models import Chunk, Document, FinancialFact
+
+    pdf_path = tmp_path / "cell_hl.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=600, height=800)
+        page.insert_text((40, 100), "Doanh thu thuan")
+        page.insert_text((300, 100), "4.500")
+        pdf.save(pdf_path)
+
+    service = api.service
+    chk = Chunk(
+        id="c-tbl",
+        document_id="doc-cell",
+        source=str(pdf_path),
+        page=1,
+        text="Doanh thu thuan | 4.500",
+        bbox=[20.0, 40.0, 500.0, 220.0],
+        extraction_method="ocr",
+    )
+    fct = FinancialFact(
+        id="f-cell",
+        document_id="doc-cell",
+        chunk_id="c-tbl",
+        source=str(pdf_path),
+        page=1,
+        metric="Doanh thu thuan",
+        value=4500.0,
+        raw_value="4.500",
+        unit="VND",
+        period=2026,
+        period_label="2026",
+        period_kind="year",
+        scope="separate",
+        statement="table",
+        bbox=[290.0, 85.0, 380.0, 115.0],
+        confidence=0.9,
+    )
+    doc = Document(id="doc-cell", source=str(pdf_path), name="cell_hl.pdf", pages=[], scope="separate")
+    service.store.save_document(doc)
+    service.graph.add_document(doc, [chk], [fct])
+    service.retriever.upsert([chk])
+    service.store.save_facts([fct])
+
+    # Cell highlight with fact_id must draw orange inside cell bbox [290..380], NOT table left edge x=20.
+    img_fact = client.get("/documents/doc-cell/pages/1?chunk_id=c-tbl&fact_id=f-cell")
+    assert img_fact.status_code == 200
+    pix = pymupdf.Pixmap(img_fact.content)
+    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3]
+    orange_mask = (arr[:, :, 0] > 200) & (arr[:, :, 1] < 160) & (arr[:, :, 2] < 50)
+    _ys, xs = np.where(orange_mask)
+    assert len(xs) > 0
+    # 1.5x zoom scale -> cell x0=290*1.5=435..380*1.5=570 (table chunk x0=20*1.5=30)
+    assert xs.min() >= 425
+    assert xs.max() <= 580
+
+    # Wrong page fact_id rejected cleanly.
+    assert client.get("/documents/doc-cell/pages/2?fact_id=f-cell").status_code == 404
+    with pymupdf.open(pdf_path) as raw_pdf:
+        raw_pdf.new_page(width=600, height=800)
+        raw_pdf.save(tmp_path / "cell_hl2.pdf")
+    doc2 = Document(id="doc-cell2", source=str(tmp_path / "cell_hl2.pdf"), name="cell_hl2.pdf", pages=[], scope="separate")
+    chk2 = chk.model_copy(update={"id": "c-tbl2", "document_id": "doc-cell2"})
+    fct2 = fct.model_copy(update={"id": "f-cell2", "document_id": "doc-cell2", "chunk_id": "c-tbl2"})
+    service.store.save_document(doc2)
+    service.graph.add_document(doc2, [chk2], [fct2])
+    assert client.get("/documents/doc-cell2/pages/2?fact_id=f-cell2").status_code == 400
+
+    html_text = client.get("/").text
+    assert 'id="extractedTables"' in html_text
+    assert 'id="tablesCount"' in html_text
+    js_text = client.get("/assets/dashboard.js").text
+    assert "parseVietnameseNumberInput" in js_text
+    assert "loadExtractedTables" in js_text
+    assert "fact_id" in js_text
+

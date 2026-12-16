@@ -6,7 +6,9 @@ No issuer-specific values. Every accepted value retains its row and PDF coordina
 import re
 import unicodedata
 from calendar import monthrange
+from collections.abc import Sequence
 from datetime import date
+from typing import Any, Literal
 
 from .ingestion import _stable_id
 from .models import Chunk, Document, PageContent
@@ -20,13 +22,14 @@ def fold(text: str) -> str:
     )
 
 
-METRICS = {
+METRICS_TT99 = {
     "income": {
         "01": "Doanh thu bán hàng và cung cấp dịch vụ",
         "02": "Các khoản giảm trừ doanh thu",
         "10": "Doanh thu thuần",
         "11": "Giá vốn hàng bán",
         "20": "Lợi nhuận gộp",
+        "21": "Lãi/lỗ của hoạt động bán, thanh lý bất động sản đầu tư",
         "22": "Doanh thu hoạt động tài chính",
         "23": "Chi phí tài chính",
         "24": "Chi phí lãi vay",
@@ -73,16 +76,203 @@ METRICS = {
     },
 }
 
+METRICS_TT200 = {
+    "income": {
+        "01": "Doanh thu bán hàng và cung cấp dịch vụ",
+        "02": "Các khoản giảm trừ doanh thu",
+        "10": "Doanh thu thuần",
+        "11": "Giá vốn hàng bán",
+        "20": "Lợi nhuận gộp",
+        "21": "Doanh thu hoạt động tài chính",
+        "22": "Chi phí tài chính",
+        "23": "Chi phí lãi vay",
+        "25": "Chi phí bán hàng",
+        "26": "Chi phí quản lý doanh nghiệp",
+        "30": "Lợi nhuận thuần từ hoạt động kinh doanh",
+        "31": "Thu nhập khác",
+        "32": "Chi phí khác",
+        "40": "Lợi nhuận khác",
+        "50": "Lợi nhuận trước thuế",
+        "51": "Thuế TNDN hiện hành",
+        "52": "Thuế TNDN hoãn lại",
+        "60": "Lợi nhuận sau thuế",
+    },
+    "balance": {
+        "100": "Tài sản ngắn hạn",
+        "110": "Tiền và các khoản tương đương tiền",
+        "120": "Đầu tư tài chính ngắn hạn",
+        "130": "Phải thu ngắn hạn",
+        "140": "Hàng tồn kho",
+        "150": "Tài sản ngắn hạn khác",
+        "200": "Tài sản dài hạn",
+        "210": "Phải thu dài hạn",
+        "220": "Tài sản cố định",
+        "230": "Bất động sản đầu tư",
+        "240": "Tài sản dở dang dài hạn",
+        "250": "Đầu tư tài chính dài hạn",
+        "260": "Tài sản dài hạn khác",
+        "270": "Tổng tài sản",
+        "300": "Nợ phải trả",
+        "310": "Nợ ngắn hạn",
+        "330": "Nợ dài hạn",
+        "400": "Vốn chủ sở hữu",
+        "440": "Tổng nguồn vốn",
+    },
+    "cashflow": dict(METRICS_TT99["cashflow"]),
+}
+
+METRICS = METRICS_TT99
+
+CANONICAL_CODES: dict[str, dict[str, tuple[str, str]]] = {
+    "total_assets": {"tt99": ("balance", "280"), "tt200": ("balance", "270")},
+    "other_current_assets": {"tt99": ("balance", "160"), "tt200": ("balance", "150")},
+    "investment_properties": {"tt99": ("balance", "240"), "tt200": ("balance", "230")},
+    "long_term_wip": {"tt99": ("balance", "250"), "tt200": ("balance", "240")},
+    "long_term_financial_investments": {"tt99": ("balance", "260"), "tt200": ("balance", "250")},
+    "other_non_current_assets": {"tt99": ("balance", "270"), "tt200": ("balance", "260")},
+    "investment_property_disposal": {"tt99": ("income", "21")},
+    "financial_income": {"tt99": ("income", "22"), "tt200": ("income", "21")},
+    "financial_expenses": {"tt99": ("income", "23"), "tt200": ("income", "22")},
+    "interest_expenses": {"tt99": ("income", "24"), "tt200": ("income", "23")},
+}
+
+_CANONICAL_BY_STD_CODE: dict[str, dict[tuple[str, str], str]] = {
+    std: {pair: key for key, std_map in CANONICAL_CODES.items() if (pair := std_map.get(std))}
+    for std in ("tt99", "tt200")
+}
+
+_CANONICAL_METRIC_NAME_ALIASES: dict[str, str] = {
+    "tong tai san": "total_assets",
+    "tong cong tai san": "total_assets",
+    "total assets": "total_assets",
+    "total resources": "total_assets",
+    "tai san ngan han khac": "other_current_assets",
+    "bat dong san dau tu": "investment_properties",
+    "tai san do dang dai han": "long_term_wip",
+    "dau tu tai chinh dai han": "long_term_financial_investments",
+    "tai san dai han khac": "other_non_current_assets",
+    "doanh thu hoat dong tai chinh": "financial_income",
+    "doanh thu tai chinh": "financial_income",
+    "financial income": "financial_income",
+    "chi phi tai chinh": "financial_expenses",
+    "financial expenses": "financial_expenses",
+    "chi phi lai vay": "interest_expenses",
+    "interest expenses": "interest_expenses",
+}
+
+
+def metrics_for_standard(standard: str | None) -> dict[str, dict[str, str]]:
+    """Return coded financial statement dictionary for TT200 or TT99 (default TT99)."""
+    return METRICS_TT200 if standard == "tt200" else METRICS_TT99
+
+
+def canonical_metric_key(
+    statement: str | None,
+    metric_code: str | None,
+    accounting_standard: str | None = None,
+    metric_name: str | None = None,
+) -> str | None:
+    """Resolve a (statement, metric_code, standard) or metric name to a canonical key."""
+    if statement and metric_code:
+        if accounting_standard in {"tt99", "tt200"}:
+            key = _CANONICAL_BY_STD_CODE[accounting_standard].get((statement, str(metric_code)))
+            if key:
+                return key
+        elif metric_name:
+            folded_name = re.sub(r"\s+", " ", fold(metric_name)).strip()
+            for alias, key in _CANONICAL_METRIC_NAME_ALIASES.items():
+                if alias in folded_name:
+                    return key
+        # Common codes shared identically between TT99 and TT200
+        if (statement, str(metric_code)) not in {
+            ("balance", "150"),
+            ("balance", "160"),
+            ("balance", "230"),
+            ("balance", "240"),
+            ("balance", "250"),
+            ("balance", "260"),
+            ("balance", "270"),
+            ("balance", "280"),
+            ("income", "21"),
+            ("income", "22"),
+            ("income", "23"),
+            ("income", "24"),
+        }:
+            return f"{statement}:{metric_code}"
+        if (statement, str(metric_code)) == ("balance", "280"):
+            return "total_assets"
+        if (statement, str(metric_code)) == ("income", "24"):
+            return "interest_expenses"
+    if metric_name:
+        folded_name = re.sub(r"\s+", " ", fold(metric_name)).strip()
+        for alias, key in _CANONICAL_METRIC_NAME_ALIASES.items():
+            if alias in folded_name:
+                return key
+    return None
+
+
+def resolve_code_for_standard(
+    statement: str,
+    metric_code: str,
+    target_standard: str | None,
+    *,
+    source_standard: str | None = None,
+    canonical_metric: str | None = None,
+) -> tuple[str, str] | None:
+    """Translate a canonical/source (statement, code) into the target accounting standard."""
+    tgt = target_standard if target_standard in {"tt99", "tt200"} else "tt99"
+    if canonical_metric and canonical_metric in CANONICAL_CODES:
+        return CANONICAL_CODES[canonical_metric].get(tgt)
+    src = source_standard if source_standard in {"tt99", "tt200"} else "tt99"
+    src_metrics = metrics_for_standard(src)
+    if metric_code not in src_metrics.get(statement, {}):
+        # If code does not exist in source standard, check the other standard (e.g. TT99 canonical).
+        alt = "tt99" if src == "tt200" else "tt200"
+        if metric_code in metrics_for_standard(alt).get(statement, {}):
+            src = alt
+    canonical = _CANONICAL_BY_STD_CODE[src].get((statement, str(metric_code)))
+    if canonical:
+        return CANONICAL_CODES[canonical].get(tgt)
+    if str(metric_code) in metrics_for_standard(tgt).get(statement, {}):
+        return (statement, str(metric_code))
+    return (statement, str(metric_code))
+
 
 def statement_kind(text):
     header = fold(text[:550]).replace(" ", "")
-    if "banthuyetminh" in header or "thuyetminhbaocao" in header:
+    if (
+        "banthuyetminh" in header
+        or "thuyetminhbaocao" in header
+        or "notestothefinancialstatements" in header
+        or "notestofinancialstatements" in header
+    ):
         return None
-    if "baocaoketqua" in header and "kinhdoanh" in header:
+    if (
+        ("baocaoketqua" in header and "kinhdoanh" in header)
+        or "incomestatement" in header
+        or "statementofincome" in header
+        or "statementofprofitorloss" in header
+        or "resultsofoperations" in header
+    ):
         return "income"
-    if "baocaotinhhinh" in header or "bangcandoiketoan" in header:
+    if (
+        "baocaotinhhinh" in header
+        or "bangcandoiketoan" in header
+        or "balancesheet" in header
+        or "statementoffinancialposition" in header
+    ):
         return "balance"
-    if "baocaoluu" in header:
+    if (
+        "baocaoluu" in header
+        or "cashflowstatement" in header
+        or "statementofcashflows" in header
+    ):
+        return "cashflow"
+    if "b01-dn" in header or "b01a-dn" in header:
+        return "balance"
+    if "b02-dn" in header or "b02a-dn" in header:
+        return "income"
+    if "b03-dn" in header or "b03a-dn" in header:
         return "cashflow"
     return None
 
@@ -113,15 +303,47 @@ def money(raw: str):
 def _period_span(header_text: str) -> str | None:
     folded = fold(header_text)
     compact = folded.replace(" ", "")
-    if "bathang" in compact or re.search(r"(?<!\d)0?3\s*thang", folded):
+    if (
+        "bathang" in compact
+        or "threemonths" in compact
+        or "3months" in compact
+        or re.search(r"(?<!\d)0?3\s*(?:thang|months?)", folded)
+        or re.search(r"\bq[1-4]\b", folded)
+    ):
         return "quarter"
-    if "sauthang" in compact or "bannien" in compact or re.search(r"(?<!\d)0?6\s*thang", folded):
+    if (
+        "sauthang" in compact
+        or "bannien" in compact
+        or "sixmonths" in compact
+        or "6months" in compact
+        or "halfyear" in compact
+        or "interim" in compact
+        or re.search(r"(?<!\d)0?6\s*(?:thang|months?)", folded)
+    ):
         return "half_year"
-    if "chinthang" in compact or re.search(r"(?<!\d)0?9\s*thang", folded):
+    if (
+        "chinthang" in compact
+        or "ninemonths" in compact
+        or "9months" in compact
+        or re.search(r"(?<!\d)0?9\s*(?:thang|months?)", folded)
+    ):
         return "nine_months"
     if (
-        any(token in compact for token in ("canam", "namtaichinh", "chokynam", "namketthuc"))
-        or re.search(r"(?<!\d)12\s*thang", folded)
+        any(
+            token in compact
+            for token in (
+                "canam",
+                "namtaichinh",
+                "chokynam",
+                "namketthuc",
+                "twelvemonths",
+                "12months",
+                "fortheyear",
+                "fiscalyear",
+                "yearended",
+            )
+        )
+        or re.search(r"(?<!\d)12\s*(?:thang|months?)", folded)
     ):
         return "year"
     return None
@@ -146,8 +368,37 @@ def _parse_dmy(day: int, month: int, year: int) -> date | None:
         return None
 
 
+_EN_MONTHS = {
+    "january": 1,
+    "jan": 1,
+    "february": 2,
+    "feb": 2,
+    "march": 3,
+    "mar": 3,
+    "april": 4,
+    "apr": 4,
+    "may": 5,
+    "june": 6,
+    "jun": 6,
+    "july": 7,
+    "jul": 7,
+    "august": 8,
+    "aug": 8,
+    "september": 9,
+    "sep": 9,
+    "sept": 9,
+    "october": 10,
+    "oct": 10,
+    "november": 11,
+    "nov": 11,
+    "december": 12,
+    "dec": 12,
+}
+
+
 def _extract_reference_date(text: str) -> date | None:
     folded = fold(text)
+    month_pat = "|".join(sorted(_EN_MONTHS, key=len, reverse=True))
     for pattern in (
         r"(?:tai|ket\s+thuc|den)\s+ngay\s+(\d{1,2})\s+thang\s+(\d{1,2})\s+nam\s+(20\d{2})",
         r"(?:tai|ket\s+thuc|den)\s+ngay\s+(\d{1,2})/(\d{1,2})/(20\d{2})",
@@ -156,8 +407,34 @@ def _extract_reference_date(text: str) -> date | None:
             day, month, year = map(int, m.groups())
             if dt := _parse_dmy(day, month, year):
                 return dt
+    if m := re.search(
+        rf"(?:as\s+at|at|ended)\s+(\d{{1,2}})(?:st|nd|rd|th)?\s+({month_pat})\s+(20\d{{2}})",
+        folded,
+    ):
+        day = int(m.group(1))
+        month = _EN_MONTHS[m.group(2)]
+        year = int(m.group(3))
+        if dt := _parse_dmy(day, month, year):
+            return dt
+    if m := re.search(
+        rf"(?:as\s+at|at|ended)\s+({month_pat})\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(20\d{{2}})",
+        folded,
+    ):
+        month = _EN_MONTHS[m.group(1)]
+        day = int(m.group(2))
+        year = int(m.group(3))
+        if dt := _parse_dmy(day, month, year):
+            return dt
 
-    circular_markers = ("thong tu", "ban hanh", "bo truong", "bo tai chinh")
+    circular_markers = (
+        "thong tu",
+        "ban hanh",
+        "bo truong",
+        "bo tai chinh",
+        "circular",
+        "issued with",
+        "minister of finance",
+    )
     candidates: list[tuple[int, date, bool]] = []
     for pattern in (
         r"ngay\s+(\d{1,2})\s+thang\s+(\d{1,2})\s+nam\s+(20\d{2})",
@@ -171,6 +448,11 @@ def _extract_reference_date(text: str) -> date | None:
             window = folded[max(0, m.start() - 80) : m.end() + 80]
             is_circular = any(marker in window for marker in circular_markers)
             candidates.append((m.start(), dt, is_circular))
+    for m in re.finditer(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({month_pat})\s+(20\d{{2}})\b", folded):
+        dt = _parse_dmy(int(m.group(1)), _EN_MONTHS[m.group(2)], int(m.group(3)))
+        if dt:
+            window = folded[max(0, m.start() - 80) : m.end() + 80]
+            candidates.append((m.start(), dt, any(marker in window for marker in circular_markers)))
     if not candidates:
         return None
     candidates.sort(key=lambda item: item[0])
@@ -178,6 +460,19 @@ def _extract_reference_date(text: str) -> date | None:
         if not is_circular:
             return dt
     return candidates[-1][1]
+
+
+_NOTE_REF_RE = re.compile(r"^(?:[IVXLC]{1,4}\.\d+[a-z]?|\d+\.\d+[a-z]?)$", re.IGNORECASE)
+
+
+def _extract_note_ref(words: list, code_hi: float, starts: float) -> str | None:
+    for w in words:
+        cx = (w[0] + w[2]) / 2
+        if code_hi <= cx < starts:
+            token = str(w[4]).strip().rstrip(".,;:")
+            if _NOTE_REF_RE.fullmatch(token):
+                return token.upper() if token[0].upper() in {"I", "V", "X", "L", "C"} else token
+    return None
 
 
 def _code_x_bounds(
@@ -193,9 +488,9 @@ def _code_x_bounds(
         if not (page.width * 0.35 < cx < starts):
             continue
         label = re.sub(r"\s+", " ", fold(str(w[4]))).strip()
-        if label in {"ma", "ma so", "maso"} and code_cx is None:
+        if label in {"ma", "ma so", "maso", "code", "cod"} and code_cx is None:
             code_cx = cx
-        elif any(token in label for token in ("thuyet", "minh")):
+        elif any(token in label for token in ("thuyet", "minh", "note")):
             note_cxs.append(cx)
     if code_cx is None:
         return None
@@ -241,16 +536,16 @@ def _detect_relative_headers(page: PageContent, kind: str) -> list[tuple[list, d
     if kind == "balance":
         prev_dt = date(ref_dt.year - 1, 12, 31)
         targets = [
-            (("so cuoi ky", "cuoi ky"), ref_dt),
-            (("so dau ky", "dau ky"), prev_dt),
+            (("so cuoi ky", "cuoi ky", "closing balance", "ending balance", "end of period"), ref_dt),
+            (("so dau ky", "dau ky", "opening balance", "beginning balance", "start of period"), prev_dt),
         ]
     else:
         prev_year = ref_dt.year - 1
         prev_day = min(ref_dt.day, monthrange(prev_year, ref_dt.month)[1])
         prev_dt = date(prev_year, ref_dt.month, prev_day)
         targets = [
-            (("ky nay",), ref_dt),
-            (("ky truoc",), prev_dt),
+            (("ky nay", "current period", "this period", "current year"), ref_dt),
+            (("ky truoc", "prior period", "previous period", "prior year"), prev_dt),
         ]
 
     matched: list[tuple[list, date]] = []
@@ -273,12 +568,351 @@ def _detect_relative_headers(page: PageContent, kind: str) -> list[tuple[list, d
     return matched
 
 
+def _detect_year_headers(page: PageContent) -> list[tuple[list, date]]:
+    ref_dt = _extract_reference_date(page.text[:650])
+    year_words = [
+        w
+        for w in page.words
+        if w[0] > page.width * 0.48
+        and w[1] < page.height * 0.30
+        and re.fullmatch(r"20\d{2}", str(w[4]).strip())
+    ]
+    if len(year_words) < 2:
+        return []
+    year_words.sort(key=lambda w: w[0])
+    chosen: list[tuple[list, date]] = []
+    seen_years: set[int] = set()
+    for w in year_words:
+        yr = int(str(w[4]).strip())
+        if yr in seen_years:
+            continue
+        seen_years.add(yr)
+        if ref_dt is not None:
+            dt = date(yr, ref_dt.month, min(ref_dt.day, monthrange(yr, ref_dt.month)[1]))
+        else:
+            dt = date(yr, 12, 31)
+        chosen.append((w, dt))
+        if len(chosen) == 2:
+            break
+    if len(chosen) != 2:
+        return []
+    c0 = (chosen[0][0][0] + chosen[0][0][2]) / 2
+    c1 = (chosen[1][0][0] + chosen[1][0][2]) / 2
+    return chosen if c1 - c0 >= page.width * 0.08 else []
+
+
+_MARKER_CODES = {"21", "22", "23", "24", "270", "280"}
+
+
+def _evaluate_code_label_signal(
+    kind: str | None, code: str, label_text: str
+) -> tuple[int, int]:
+    """Return (tt99_score, tt200_score) for a row's (statement_kind, code, folded_label)."""
+    tt99, tt200 = 0, 0
+    if code == "280" and (
+        kind == "balance" or "tong" in label_text or "total" in label_text
+    ):
+        tt99 += 2
+    elif code == "270" and kind in {"balance", None}:
+        if any(
+            tok in label_text
+            for tok in ("tai san dai han khac", "other non current", "other long term")
+        ):
+            tt99 += 2
+        elif "tong" in label_text or "total" in label_text:
+            tt200 += 2
+        elif kind == "balance":
+            tt200 += 1
+    elif code == "21" and kind in {"income", None}:
+        if ("doanh thu" in label_text and "tai chinh" in label_text) or any(
+            tok in label_text for tok in ("financial income", "finance income")
+        ):
+            tt200 += 2
+        elif any(
+            tok in label_text
+            for tok in ("bat dong san", "thanh ly", "investment propert", "disposal")
+        ):
+            tt99 += 2
+    elif code == "22" and kind in {"income", None}:
+        if any(
+            tok in label_text
+            for tok in ("chi phi tai chinh", "financial expense", "finance cost")
+        ):
+            tt200 += 2
+        elif ("doanh thu" in label_text and "tai chinh" in label_text) or any(
+            tok in label_text for tok in ("financial income", "finance income")
+        ):
+            tt99 += 2
+    elif code == "23" and kind in {"income", None}:
+        if "lai vay" in label_text or "interest" in label_text:
+            tt200 += 2
+        elif any(
+            tok in label_text
+            for tok in ("chi phi tai chinh", "financial expense", "finance cost")
+        ):
+            tt99 += 2
+    elif (
+        code == "24"
+        and kind in {"income", None}
+        and ("lai vay" in label_text or "interest" in label_text)
+    ):
+        tt99 += 2
+    return tt99, tt200
+
+
+def detect_accounting_standard(
+    pages: Document | Sequence[PageContent] | PageContent | str,
+    *,
+    year: int | None = None,
+) -> Literal["tt99", "tt200", "unknown"]:
+    """Detect Vietnamese accounting standard ('tt99' | 'tt200' | 'unknown').
+
+    Priority:
+    (a) Distinctive statement codes & line labels (280 vs 270; income 21/22/23/24).
+    (b) Statement titles ('Báo cáo tình hình tài chính' vs 'Bảng cân đối kế toán').
+    (c) Report year (>= 2026 -> tt99, <= 2025 -> tt200).
+    """
+    if isinstance(pages, Document):
+        if year is None:
+            year = pages.year
+        page_list = list(pages.pages)
+    elif isinstance(pages, PageContent):
+        page_list = [pages]
+    elif isinstance(pages, str):
+        page_list = [PageContent(page=1, text=pages)]
+    else:
+        page_list = list(pages)
+
+    tt99_a = 0
+    tt200_a = 0
+    saw_280 = False
+    active_kind: str | None = None
+
+    for page in page_list:
+        detected_kind = statement_kind(page.text)
+        kind = detected_kind or (active_kind if page.words else None)
+        if detected_kind is not None:
+            active_kind = detected_kind
+        elif not page.words:
+            active_kind = None
+
+        if page.words and page.width:
+            lines = spatial_lines(page.words)
+            for row_idx, (y, words) in enumerate(lines):
+                code_tokens = [
+                    w
+                    for w in words
+                    if page.width * 0.25 < (w[0] + w[2]) / 2 < page.width * 0.72
+                    and str(w[4]).strip(".") in _MARKER_CODES
+                ]
+                if not code_tokens and page.secondary_words:
+                    code_tokens = [
+                        w
+                        for w in page.secondary_words
+                        if abs((w[1] + w[3]) / 2 - y) <= 4
+                        and page.width * 0.25 < (w[0] + w[2]) / 2 < page.width * 0.72
+                        and str(w[4]).strip(".") in _MARKER_CODES
+                    ]
+                if len(code_tokens) != 1:
+                    continue
+                cw = code_tokens[0]
+                code = str(cw[4]).strip(".")
+                cx = (cw[0] + cw[2]) / 2
+                label_words = [w for w in words if (w[0] + w[2]) / 2 < cx - 4]
+                if not label_words and row_idx > 0 and y - lines[row_idx - 1][0] < 20:
+                    label_words = [w for w in lines[row_idx - 1][1] if (w[0] + w[2]) / 2 < cx - 4]
+                label_text = re.sub(
+                    r"\s+", " ", fold(" ".join(str(w[4]) for w in label_words))
+                ).strip()
+                if code == "280" and kind in {"balance", None}:
+                    saw_280 = True
+                s99, s200 = _evaluate_code_label_signal(kind, code, label_text)
+                tt99_a += s99
+                tt200_a += s200
+        else:
+            for tbl in page.structured_tables:
+                by_row: dict[int, list] = {}
+                for cell in tbl.cells:
+                    by_row.setdefault(cell.row, []).append(cell)
+                for r_idx in sorted(by_row):
+                    row_cells = sorted(by_row[r_idx], key=lambda c: c.col)
+                    for idx, cell in enumerate(row_cells):
+                        token = (cell.text or "").strip().strip(".")
+                        if token in _MARKER_CODES and idx > 0:
+                            prefix = re.sub(
+                                r"\s+",
+                                " ",
+                                fold(" ".join(c.text for c in row_cells[:idx])),
+                            ).strip()
+                            if token == "280" and kind in {"balance", None}:
+                                saw_280 = True
+                            s99, s200 = _evaluate_code_label_signal(kind, token, prefix)
+                            tt99_a += s99
+                            tt200_a += s200
+            for line in page.text.splitlines():
+                folded_line = re.sub(r"\s+", " ", fold(line)).strip()
+                for code in _MARKER_CODES:
+                    if m := re.search(rf"(?<!\d){code}(?!\d)", folded_line):
+                        prefix = folded_line[: m.start()].strip()
+                        if not prefix:
+                            continue
+                        if code == "280" and kind in {"balance", None}:
+                            saw_280 = True
+                        s99, s200 = _evaluate_code_label_signal(kind, code, prefix)
+                        tt99_a += s99
+                        tt200_a += s200
+
+    # If 280 appeared on balance sheet, ambiguous bare-270 without label must not trigger tt200.
+    if saw_280 and tt99_a > 0 and tt200_a == 1:
+        tt200_a = 0
+    if tt99_a > tt200_a:
+        return "tt99"
+    if tt200_a > tt99_a:
+        return "tt200"
+
+    # Priority (b): Table title & explicit Circular reference
+    has_tt99_title = False
+    has_tt200_title = False
+    has_circ_99 = False
+    has_circ_200 = False
+    for page in page_list:
+        header = fold(page.text[:650])
+        compact = header.replace(" ", "")
+        if "baocaotinhhinhtaichinh" in compact or "statementoffinancialposition" in compact:
+            has_tt99_title = True
+        if "bangcandoiketoan" in compact or "balancesheet" in compact:
+            has_tt200_title = True
+        if re.search(r"(?:thong\s*tu(?:\s+so)?|circular(?:\s+no\.?)?)\s*99/2025", header):
+            has_circ_99 = True
+        if re.search(r"(?:thong\s*tu(?:\s+so)?|circular(?:\s+no\.?)?)\s*200/2014", header):
+            has_circ_200 = True
+
+    if has_tt99_title and not has_tt200_title:
+        return "tt99"
+    if has_tt200_title and not has_tt99_title:
+        return "tt200"
+    if has_circ_99 and not has_circ_200:
+        return "tt99"
+    if has_circ_200 and not has_circ_99:
+        return "tt200"
+
+    # Priority (c): Report year
+    effective_year = year
+    if effective_year is None:
+        for page in page_list:
+            ref_dt = _extract_reference_date(page.text[:650])
+            if ref_dt is not None:
+                effective_year = ref_dt.year
+                break
+        if effective_year is None:
+            for page in page_list:
+                yrs = re.findall(r"\b(20\d{2})\b", page.text[:650])
+                if yrs:
+                    effective_year = max(int(y) for y in yrs)
+                    break
+    if effective_year is not None:
+        return "tt99" if effective_year >= 2026 else "tt200"
+    return "unknown"
+
+
+def infer_standard_from_facts(facts: Sequence[Any]) -> Literal["tt99", "tt200", "unknown"]:
+    """Infer accounting standard from extracted FinancialFacts when metadata is absent."""
+    explicit_tt99 = any(getattr(f, "accounting_standard", "unknown") == "tt99" for f in facts)
+    explicit_tt200 = any(getattr(f, "accounting_standard", "unknown") == "tt200" for f in facts)
+    if explicit_tt99 and not explicit_tt200:
+        return "tt99"
+    if explicit_tt200 and not explicit_tt99:
+        return "tt200"
+
+    tt99_score, tt200_score = 0, 0
+    saw_280 = False
+    for f in facts:
+        stmt = getattr(f, "statement", None)
+        code = getattr(f, "metric_code", None)
+        label = re.sub(r"\s+", " ", fold(str(getattr(f, "metric", "") or ""))).strip()
+        if not code:
+            continue
+        if stmt == "balance" and code == "280":
+            saw_280 = True
+        s99, s200 = _evaluate_code_label_signal(stmt, str(code), label)
+        tt99_score += s99
+        tt200_score += s200
+    if saw_280 and tt99_score > 0 and tt200_score == 1:
+        tt200_score = 0
+    if tt99_score > tt200_score:
+        return "tt99"
+    if tt200_score > tt99_score:
+        return "tt200"
+
+    periods = [int(p) for f in facts if (p := getattr(f, "period", None)) is not None]
+    if periods:
+        return "tt99" if max(periods) >= 2026 else "tt200"
+    return "unknown"
+
+
+_STATEMENT_UNIT_RE = re.compile(
+    r"(?:đơn\s+vị(?:\s+tính)?|đvt|unit)\s*[:\-]?\s*"
+    r"(nghìn\s+tỷ\s+(?:đồng|vnd)|ngàn\s+tỷ\s+(?:đồng|vnd)|"
+    r"triệu\s+(?:đồng|vnd)|nghìn\s+(?:đồng|vnd)|ngàn\s+(?:đồng|vnd)|"
+    r"tỷ\s+(?:đồng|vnd)|vnd|đồng)\b",
+    re.IGNORECASE,
+)
+_SCALED_UNIT_RE = re.compile(
+    r"(?<![A-Za-zÀ-ỹĐđ])"
+    r"(nghìn\s+tỷ\s+(?:đồng|vnd)|ngàn\s+tỷ\s+(?:đồng|vnd)|"
+    r"triệu\s+(?:đồng|vnd)|nghìn\s+(?:đồng|vnd)|ngàn\s+(?:đồng|vnd)|"
+    r"tỷ\s+(?:đồng|vnd))"
+    r"(?![A-Za-zÀ-ỹĐđ])",
+    re.IGNORECASE,
+)
+_PAGE_FOOTER_RE = re.compile(
+    r"^(?:(?:trang|page)\s*\d+(?:\s*(?:/|của|of)\s*\d+)?|[-–—]?\s*\d{1,4}\s*[-–—]?)$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_statement_unit(token: str) -> str:
+    compact = re.sub(r"\s+", " ", fold(token)).strip()
+    if "nghin ty" in compact or "ngan ty" in compact:
+        return "nghìn tỷ đồng"
+    if "trieu" in compact:
+        return "triệu đồng"
+    if "nghin" in compact or "ngan" in compact:
+        return "nghìn đồng"
+    if "ty" in compact:
+        return "tỷ đồng"
+    if compact == "vnd":
+        return "VND"
+    return "đồng"
+
+
+def _detect_statement_unit(text: str) -> str | None:
+    head = text[:1200]
+    if m := _STATEMENT_UNIT_RE.search(head):
+        return _normalize_statement_unit(m.group(1))
+    if m := _SCALED_UNIT_RE.search(head):
+        return _normalize_statement_unit(m.group(1))
+    if re.search(r"\bVND\b", head):
+        return "VND"
+    return None
+
+
 def extract_statement(page: PageContent, document: Document, context: dict | None = None):
     kind = statement_kind(page.text)
     if not page.words or not page.width:
         if context:
             context.clear()
         return [], []
+    detected_std: str = (
+        document.accounting_standard
+        if document.accounting_standard in {"tt99", "tt200"}
+        else (
+            context["accounting_standard"]
+            if context and context.get("accounting_standard") in {"tt99", "tt200"}
+            else detect_accounting_standard([page], year=document.year)
+        )
+    )
+    metrics_map = metrics_for_standard(detected_std)
     warnings = []
     headers = []
 
@@ -297,18 +931,24 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
         rel_headers = _detect_relative_headers(page, kind)
         if len(rel_headers) == 2:
             headers = rel_headers
+    if len(headers) != 2 and kind:
+        year_headers = _detect_year_headers(page)
+        if len(year_headers) == 2:
+            headers = year_headers
 
     span = _period_span(page.text[:650])
     code_lo, code_hi = page.width * 0.43, page.width * 0.50
     is_continuation = False
+    statement_unit: str | None = None
     # Check if page is continuing an active statement from the preceding page
     if context and context.get("kind") and page.page == context.get("page_num", -1) + 1:
         cand_kind = context["kind"]
         if kind is None or kind == cand_kind:
             cand_lo, cand_hi = context.get("code_bounds", (page.width * 0.43, page.width * 0.50))
             all_words = page.words + page.secondary_words
+            cand_metrics = metrics_map[cand_kind]
             has_codes = any(
-                w[4].strip(".") in METRICS[cand_kind]
+                w[4].strip(".") in cand_metrics
                 for w in all_words
                 if cand_lo < (w[0] + w[2]) / 2 < cand_hi
             ) or bool(page.recovered_codes)
@@ -316,6 +956,7 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
             if has_codes and needs_stitch:
                 kind = cand_kind
                 span = context.get("span")
+                statement_unit = context.get("unit") or _detect_statement_unit(page.text) or "VND"
                 if len(headers) == 2:
                     centers = [(w[0] + w[2]) / 2 for w, _ in headers]
                     boundary = sum(centers) / 2
@@ -359,21 +1000,25 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
             return [], [
                 f"Trang {page.page}: chưa hỗ trợ tự gán kỳ cho bảng không rõ giai đoạn ba tháng."
             ]
-        units = ["VND" if re.search(r"\bVND\b", page.text[:1000]) else None] * 2
-        if not all(units):
+        statement_unit = _detect_statement_unit(page.text)
+        if not statement_unit:
             if context:
                 context.clear()
             return [], [f"Trang {page.page}: thiếu đơn vị tiền tệ rõ ràng."]
+    assert statement_unit is not None
     lines = spatial_lines(page.words)
     chunks = []
     for row_index, (y, words) in enumerate(lines):
-        if y <= header_y + 10 or y > page.height * 0.88:
+        if y <= header_y + 10 or y > page.height * 0.94:
+            continue
+        row_str = re.sub(r"\s+", " ", " ".join(str(w[4]) for w in words)).strip()
+        if y >= page.height * 0.85 and _PAGE_FOOTER_RE.fullmatch(row_str):
             continue
         code_words = [
             w
             for w in words
             if code_lo < (w[0] + w[2]) / 2 < code_hi
-            and w[4].strip(".") in METRICS[kind]
+            and w[4].strip(".") in metrics_map[kind]
         ]
         if not code_words:
             code_words = [
@@ -381,7 +1026,7 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                 for w in page.secondary_words
                 if abs((w[1] + w[3]) / 2 - y) <= 4
                 and code_lo < (w[0] + w[2]) / 2 < code_hi
-                and w[4].strip(".") in METRICS[kind]
+                and w[4].strip(".") in metrics_map[kind]
             ]
         code_note = None
         if len(code_words) == 1:
@@ -395,6 +1040,7 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
             warnings.append(f"Trang {page.page}: {code_note}")
         else:
             continue
+        note_ref = _extract_note_ref(words, code_hi, starts)
         values = []
         bbox = [
             max(0, min(w[0] for w in words) - 2),
@@ -445,16 +1091,18 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
             period, period_kind = _format_period(dt, kind, span)
             values.append(
                 {
-                    "metric": METRICS[kind][code],
+                    "metric": metrics_map[kind][code],
                     "metric_code": code,
                     "value": value,
                     "raw_value": raw,
                     "period": dt.year,
                     "period_label": period,
                     "period_kind": period_kind,
-                    "unit": "VND",
+                    "unit": statement_unit,
                     "statement": kind,
                     "recognition_note": recognition_note,
+                    "note_ref": note_ref,
+                    "accounting_standard": detected_std,
                 }
             )
         if not values:
@@ -474,10 +1122,11 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                 ticker=document.ticker,
                 year=document.year,
                 scope=document.scope,
-                text=f"{METRICS[kind][code]} (mã {code}; {document.scope}): {body}",
+                text=f"{metrics_map[kind][code]} (mã {code}; {document.scope}): {body}",
                 bbox=bbox,
                 extraction_method=page.extraction_method,
                 financial_rows=values,
+                accounting_standard=detected_std,
             )
         )
     if context is not None:
@@ -495,6 +1144,8 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                     "ends": ends,
                     "code_bounds": (code_lo, code_hi),
                     "page_num": page.page,
+                    "accounting_standard": detected_std,
+                    "unit": statement_unit,
                 }
             )
     return chunks, warnings

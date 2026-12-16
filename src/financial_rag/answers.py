@@ -5,7 +5,12 @@ from decimal import Decimal
 
 from .calculator import calculate
 from .extraction import parse_vietnamese_number
-from .financial_tables import fold, money
+from .financial_tables import (
+    fold,
+    infer_standard_from_facts,
+    money,
+    resolve_code_for_standard,
+)
 from .models import AskResponse, Evidence
 
 ALIASES = {
@@ -27,6 +32,35 @@ ALIASES = {
     "luu chuyen tien thuan tu hoat dong dau tu": "dong tien dau tu",
     "dong tien tu hoat dong tai chinh": "dong tien tai chinh",
     "luu chuyen tien thuan tu hoat dong tai chinh": "dong tien tai chinh",
+    "total assets": "tong tai san",
+    "total resources": "tong nguon von",
+    "current assets": "tai san ngan han",
+    "non current assets": "tai san dai han",
+    "long term assets": "tai san dai han",
+    "cash and cash equivalents": "tien va cac khoan tuong duong tien",
+    "inventories": "hang ton kho",
+    "total liabilities": "no phai tra",
+    "owners equity": "von chu so huu",
+    "owner s equity": "von chu so huu",
+    "shareholders equity": "von chu so huu",
+    "net revenue": "doanh thu thuan",
+    "net sales": "doanh thu thuan",
+    "cost of goods sold": "gia von",
+    "gross profit": "loi nhuan gop",
+    "profit before tax": "loi nhuan truoc thue",
+    "profit after tax": "loi nhuan sau thue",
+    "net profit": "loi nhuan sau thue",
+    "operating profit": "loi nhuan thuan tu hoat dong kinh doanh",
+    "financial income": "doanh thu hoat dong tai chinh",
+    "chi phi tai chinh": "chi phi tai chinh",
+    "lai lo cua hoat dong ban thanh ly bat dong san dau tu": "lai lo ban thanh ly bat dong san dau tu",
+    "lai lo hoat dong ban thanh ly bat dong san dau tu": "lai lo ban thanh ly bat dong san dau tu",
+    "lai lo thanh ly bat dong san dau tu": "lai lo ban thanh ly bat dong san dau tu",
+    "lai lo ban bat dong san dau tu": "lai lo ban thanh ly bat dong san dau tu",
+    "financial expenses": "chi phi tai chinh",
+    "interest expenses": "chi phi lai vay",
+    "selling expenses": "chi phi ban hang",
+    "general and administrative expenses": "chi phi quan ly doanh nghiep",
 }
 INTENTS = [
     ("loi nhuan sau thue", "income", "60"),
@@ -34,6 +68,7 @@ INTENTS = [
     ("loi nhuan thuan tu hoat dong kinh doanh", "income", "30"),
     ("loi nhuan gop", "income", "20"),
     ("doanh thu thuan", "income", "10"),
+    ("lai lo ban thanh ly bat dong san dau tu", "income", "21"),
     ("doanh thu hoat dong tai chinh", "income", "22"),
     ("doanh thu ban hang", "income", "01"),
     ("doanh thu", "income", "10"),
@@ -67,6 +102,8 @@ RATIO_INTENTS = [
 
 def expand_query(question):
     result = fold(question)
+    result = re.sub(r"\blai/lo\b", "lai lo", result)
+    result = re.sub(r"\bban,\s*thanh ly\b", "ban thanh ly", result)
     result = re.sub(r"\bq([1-4])\b", r"quy \1", result)
     for alias, full in ALIASES.items():
         result = re.sub(r"\b" + re.escape(alias) + r"\b", full, result)
@@ -257,7 +294,39 @@ def _resolve_single_factual(service, document_id, q, matches, ratio_spec, margin
             "margin_comparison_unsupported",
         )
     all_facts = service.graph.get_facts(document_id)
+    report = service.graph.get_report(document_id) or {}
+    doc_std = report.get("accounting_standard")
+    if doc_std not in {"tt99", "tt200"}:
+        doc_std = infer_standard_from_facts(all_facts)
+    if not ratio_spec and not margin and doc_std in {"tt99", "tt200"}:
+        resolved_intent = resolve_code_for_standard(
+            intent[0], intent[1], doc_std, source_standard="tt99"
+        )
+        if resolved_intent is None:
+            return AskResponse(
+                answer="Chỉ tiêu này không thuộc hệ thống mã chỉ tiêu của báo cáo hiện tại.",
+                evidence=[],
+                mode="evidence",
+            )
+        intent = resolved_intent
     facts = [f for f in all_facts if (f.statement, f.metric_code) == intent]
+    if not facts and (
+        intent == ("balance", "280")
+        or (doc_std == "tt200" and intent == ("balance", "270"))
+    ):
+        facts = [
+            f
+            for f in all_facts
+            if f.statement == "balance"
+            and (
+                f.metric_code == "440"
+                or (
+                    doc_std != "tt99"
+                    and f.metric_code == "270"
+                    and any(tok in fold(f.metric) for tok in ("tong", "total"))
+                )
+            )
+        ]
     if not facts:
         return AskResponse(
             answer="Chưa có số liệu trích xuất đủ chắc chắn cho chỉ tiêu này. Cần kiểm tra trang gốc.",
@@ -596,6 +665,17 @@ def answer_from_intent_payload(service, document_id: str, payload: dict) -> AskR
         return None
     label_map = {(stmt, code): phrase for phrase, stmt, code in INTENTS}
     phrase = label_map.get((statement, str(metric_code)))
+    if not phrase:
+        report = service.graph.get_report(document_id) or {}
+        doc_std = report.get("accounting_standard")
+        if doc_std not in {"tt99", "tt200"}:
+            doc_std = infer_standard_from_facts(service.graph.get_facts(document_id))
+        if doc_std == "tt200":
+            mapped = resolve_code_for_standard(
+                statement, str(metric_code), "tt99", source_standard="tt200"
+            )
+            if mapped:
+                phrase = label_map.get(mapped)
     if not phrase:
         return None
     periods = [str(p) for p in payload.get("periods", []) if p]

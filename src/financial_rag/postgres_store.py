@@ -56,8 +56,12 @@ class FinancialPostgresStore:
         min_size: int = 1,
         max_size: int = 8,
         pool: Any = None,
+        embedding_dim: int | None = None,
     ):
         self.dsn = dsn
+        if embedding_dim is not None and (isinstance(embedding_dim, bool) or int(embedding_dim) <= 0):
+            raise ValueError("EMBEDDING_DIM phải là số nguyên dương.")
+        self.embedding_dim = int(embedding_dim) if embedding_dim is not None else None
         if pool is not None:
             self._pool = pool
             self._owns_pool = False
@@ -102,10 +106,14 @@ class FinancialPostgresStore:
                     year INTEGER,
                     scope TEXT DEFAULT 'unknown',
                     reporting_period TEXT,
+                    accounting_standard TEXT DEFAULT 'unknown',
                     metadata_json JSONB DEFAULT '{}'::jsonb,
                     created_at TEXT NOT NULL
                 )
                 """
+            )
+            conn.execute(
+                "ALTER TABLE documents ADD COLUMN IF NOT EXISTS accounting_standard TEXT DEFAULT 'unknown'"
             )
             conn.execute(
                 """
@@ -127,9 +135,17 @@ class FinancialPostgresStore:
                     table_structure_engine TEXT,
                     table_cells_json JSONB,
                     financial_rows_json JSONB,
+                    chart_points_json JSONB,
+                    accounting_standard TEXT DEFAULT 'unknown',
                     search_tsv TSVECTOR
                 )
                 """
+            )
+            conn.execute(
+                "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS accounting_standard TEXT DEFAULT 'unknown'"
+            )
+            conn.execute(
+                "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS chart_points_json JSONB"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_chunks_doc_page ON chunks (document_id, page, seq)"
@@ -161,10 +177,26 @@ class FinancialPostgresStore:
                     confidence DOUBLE PRECISION NOT NULL,
                     quality TEXT DEFAULT 'unverified',
                     recognition_note TEXT,
+                    note_ref TEXT,
+                    accounting_standard TEXT DEFAULT 'unknown',
+                    suggested_value DOUBLE PRECISION,
+                    suggested_raw_value TEXT,
+                    suggestion_note TEXT,
                     page INTEGER NOT NULL
                 )
                 """
             )
+            conn.execute("ALTER TABLE facts ADD COLUMN IF NOT EXISTS note_ref TEXT")
+            conn.execute(
+                "ALTER TABLE facts ADD COLUMN IF NOT EXISTS accounting_standard TEXT DEFAULT 'unknown'"
+            )
+            conn.execute(
+                "ALTER TABLE facts ADD COLUMN IF NOT EXISTS suggested_value DOUBLE PRECISION"
+            )
+            conn.execute(
+                "ALTER TABLE facts ADD COLUMN IF NOT EXISTS suggested_raw_value TEXT"
+            )
+            conn.execute("ALTER TABLE facts ADD COLUMN IF NOT EXISTS suggestion_note TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_doc ON facts (document_id)")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_facts_metric_code "
@@ -191,18 +223,34 @@ class FinancialPostgresStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs (created_at DESC)"
             )
+            vec_type = f"vector({self.embedding_dim})" if self.embedding_dim is not None else "vector"
             conn.execute(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS chunk_embeddings (
                     chunk_id TEXT PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
                     document_id TEXT NOT NULL,
-                    embedding vector NOT NULL
+                    embedding {vec_type} NOT NULL
                 )
                 """
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_embeddings_doc ON chunk_embeddings (document_id)"
             )
+            if self.embedding_dim is not None:
+                typmod_row = conn.execute(
+                    """
+                    SELECT a.atttypmod AS typmod
+                    FROM pg_attribute a
+                    JOIN pg_class c ON c.oid = a.attrelid
+                    WHERE c.relname = 'chunk_embeddings' AND a.attname = 'embedding'
+                    """
+                ).fetchone()
+                has_fixed_dim = typmod_row is None or int(typmod_row.get("typmod", -1)) > 0
+                if has_fixed_dim:
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_embeddings_hnsw "
+                        "ON chunk_embeddings USING hnsw (embedding vector_cosine_ops)"
+                    )
 
     def save_document(self, doc: Document, metadata: dict[str, Any] | None = None):
         now = datetime.now(UTC).isoformat()
@@ -210,9 +258,10 @@ class FinancialPostgresStore:
             conn.execute(
                 """
                 INSERT INTO documents (
-                    id, source, name, ticker, year, scope, reporting_period, metadata_json, created_at
+                    id, source, name, ticker, year, scope, reporting_period,
+                    accounting_standard, metadata_json, created_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
                 ON CONFLICT(id) DO UPDATE SET
                     source=EXCLUDED.source,
                     name=EXCLUDED.name,
@@ -220,6 +269,7 @@ class FinancialPostgresStore:
                     year=EXCLUDED.year,
                     scope=EXCLUDED.scope,
                     reporting_period=EXCLUDED.reporting_period,
+                    accounting_standard=EXCLUDED.accounting_standard,
                     metadata_json=EXCLUDED.metadata_json,
                     created_at=EXCLUDED.created_at
                 """,
@@ -231,6 +281,7 @@ class FinancialPostgresStore:
                     doc.year,
                     doc.scope,
                     doc.reporting_period,
+                    doc.accounting_standard,
                     json.dumps(metadata or {}, ensure_ascii=False),
                     now,
                 ),
@@ -247,8 +298,10 @@ class FinancialPostgresStore:
             for doc_id, sample in doc_stubs.items():
                 conn.execute(
                     """
-                    INSERT INTO documents (id, source, name, ticker, year, scope, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO documents (
+                        id, source, name, ticker, year, scope, accounting_standard, created_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (id) DO NOTHING
                     """,
                     (
@@ -258,6 +311,7 @@ class FinancialPostgresStore:
                         sample.ticker,
                         sample.year,
                         sample.scope,
+                        sample.accounting_standard,
                         now,
                     ),
                 )
@@ -283,6 +337,8 @@ class FinancialPostgresStore:
                     if c.table_cells
                     else None,
                     json.dumps(c.financial_rows, ensure_ascii=False) if c.financial_rows else None,
+                    json.dumps(c.chart_points, ensure_ascii=False) if c.chart_points else None,
+                    c.accounting_standard,
                     c.text,
                 )
                 for c in chunks
@@ -293,12 +349,13 @@ class FinancialPostgresStore:
                     INSERT INTO chunks (
                         id, document_id, source, page, text, ticker, year, scope, bbox_json,
                         extraction_method, ocr_engine, table_json, table_unit,
-                        table_structure_engine, table_cells_json, financial_rows_json, search_tsv
+                        table_structure_engine, table_cells_json, financial_rows_json,
+                        chart_points_json, accounting_standard, search_tsv
                     )
                     VALUES (
                         %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb,
                         %s, %s, %s::jsonb, %s,
-                        %s, %s::jsonb, %s::jsonb, to_tsvector('simple', unaccent(%s))
+                        %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, to_tsvector('simple', unaccent(%s))
                     )
                     """,
                     chunk_records,
@@ -334,6 +391,11 @@ class FinancialPostgresStore:
                     float(f.confidence),
                     f.quality,
                     f.recognition_note,
+                    f.note_ref,
+                    f.accounting_standard,
+                    float(f.suggested_value) if f.suggested_value is not None else None,
+                    f.suggested_raw_value,
+                    f.suggestion_note,
                     f.page,
                 )
                 for f in facts
@@ -345,13 +407,15 @@ class FinancialPostgresStore:
                         id, document_id, chunk_id, source, ticker, metric, metric_code,
                         value, raw_value, unit, period, period_label, period_kind,
                         scope, statement, bbox_json, extraction_method, confidence,
-                        quality, recognition_note, page
+                        quality, recognition_note, note_ref, accounting_standard,
+                        suggested_value, suggested_raw_value, suggestion_note, page
                     )
                     VALUES (
                         %s, %s, %s, %s, %s, %s, %s,
                         %s, %s, %s, %s, %s, %s,
                         %s, %s, %s::jsonb, %s, %s,
-                        %s, %s, %s
+                        %s, %s, %s, %s,
+                        %s, %s, %s, %s
                     )
                     ON CONFLICT (id) DO UPDATE SET
                         document_id=EXCLUDED.document_id,
@@ -373,6 +437,11 @@ class FinancialPostgresStore:
                         confidence=EXCLUDED.confidence,
                         quality=EXCLUDED.quality,
                         recognition_note=EXCLUDED.recognition_note,
+                        note_ref=EXCLUDED.note_ref,
+                        accounting_standard=EXCLUDED.accounting_standard,
+                        suggested_value=EXCLUDED.suggested_value,
+                        suggested_raw_value=EXCLUDED.suggested_raw_value,
+                        suggestion_note=EXCLUDED.suggestion_note,
                         page=EXCLUDED.page
                     """,
                     fact_records,
@@ -421,6 +490,8 @@ class FinancialPostgresStore:
                         table_structure_engine=row["table_structure_engine"],
                         table_cells=[TableCell.model_validate(item) for item in cells_raw],
                         ocr_engine=row["ocr_engine"],
+                        chart_points=_json_val(row.get("chart_points_json"), []),
+                        accounting_standard=row.get("accounting_standard") or "unknown",
                     )
                 )
             return result
@@ -431,6 +502,7 @@ class FinancialPostgresStore:
         data.pop("seq", None)
         bbox_raw = data.pop("bbox_json", None)
         data["bbox"] = _json_val(bbox_raw)
+        data["accounting_standard"] = data.get("accounting_standard") or "unknown"
         return FinancialFact.model_validate(data)
 
     def load_facts(self, document_id: str | None = None) -> list[FinancialFact]:
@@ -452,6 +524,10 @@ class FinancialPostgresStore:
         raw_value: str | None = None,
         quality: str | None = None,
         recognition_note: str | None = None,
+        suggested_value: float | None = None,
+        suggested_raw_value: str | None = None,
+        suggestion_note: str | None = None,
+        clear_suggestion: bool = False,
     ) -> FinancialFact | None:
         with self._connection() as conn:
             row = conn.execute("SELECT * FROM facts WHERE id = %s", (fact_id,)).fetchone()
@@ -461,13 +537,42 @@ class FinancialPostgresStore:
             new_raw = raw_value if raw_value is not None else row["raw_value"]
             new_quality = quality if quality is not None else row["quality"]
             new_note = recognition_note if recognition_note is not None else row["recognition_note"]
+            should_clear = clear_suggestion or (quality == "verified" and suggested_value is None)
+            if should_clear:
+                new_sug_val = None
+                new_sug_raw = None
+                new_sug_note = None
+            else:
+                new_sug_val = (
+                    float(suggested_value)
+                    if suggested_value is not None
+                    else row.get("suggested_value")
+                )
+                new_sug_raw = (
+                    suggested_raw_value
+                    if suggested_raw_value is not None
+                    else row.get("suggested_raw_value")
+                )
+                new_sug_note = (
+                    suggestion_note if suggestion_note is not None else row.get("suggestion_note")
+                )
             conn.execute(
                 """
                 UPDATE facts
-                SET value = %s, raw_value = %s, quality = %s, recognition_note = %s
+                SET value = %s, raw_value = %s, quality = %s, recognition_note = %s,
+                    suggested_value = %s, suggested_raw_value = %s, suggestion_note = %s
                 WHERE id = %s
                 """,
-                (new_value, new_raw, new_quality, new_note, fact_id),
+                (
+                    new_value,
+                    new_raw,
+                    new_quality,
+                    new_note,
+                    new_sug_val,
+                    new_sug_raw,
+                    new_sug_note,
+                    fact_id,
+                ),
             )
             updated = conn.execute("SELECT * FROM facts WHERE id = %s", (fact_id,)).fetchone()
             return self._row_to_fact(updated) if updated else None
@@ -486,6 +591,9 @@ class FinancialPostgresStore:
                 "year": row["year"],
                 "scope": row["scope"],
                 "reporting_period": row["reporting_period"],
+                "accounting_standard": row.get("accounting_standard")
+                or meta.get("accounting_standard")
+                or "unknown",
                 **meta,
             }
 
@@ -506,6 +614,12 @@ class FinancialPostgresStore:
     def save_embeddings(self, rows: list[tuple[str, str, list[float]]]):
         if not rows:
             return
+        if self.embedding_dim is not None:
+            for _, _, vec in rows:
+                if len(vec) != self.embedding_dim:
+                    raise ValueError(
+                        f"Số chiều embedding ({len(vec)}) không khớp EMBEDDING_DIM={self.embedding_dim}."
+                    )
         with self._connection() as conn:
             doc_ids = {doc_id for _, doc_id, _ in rows}
             for doc_id in doc_ids:
@@ -541,10 +655,37 @@ class FinancialPostgresStore:
     ) -> list[dict[str, Any]]:
         if not query_vector:
             return []
-        vec_lit = _vector_literal(query_vector)
         dims = len(query_vector)
+        if self.embedding_dim is not None and dims != self.embedding_dim:
+            return []
+        vec_lit = _vector_literal(query_vector)
         with self._connection() as conn:
-            if document_id:
+            if self.embedding_dim is not None:
+                # Fixed vector(dim) column uses HNSW index cleanly without vector_dims() predicate.
+                if document_id:
+                    rows = conn.execute(
+                        """
+                        SELECT chunk_id, document_id,
+                               (1.0 - (embedding <=> %s::vector)) AS score
+                        FROM chunk_embeddings
+                        WHERE document_id = %s
+                        ORDER BY embedding <=> %s::vector ASC
+                        LIMIT %s
+                        """,
+                        (vec_lit, document_id, vec_lit, limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT chunk_id, document_id,
+                               (1.0 - (embedding <=> %s::vector)) AS score
+                        FROM chunk_embeddings
+                        ORDER BY embedding <=> %s::vector ASC
+                        LIMIT %s
+                        """,
+                        (vec_lit, vec_lit, limit),
+                    ).fetchall()
+            elif document_id:
                 rows = conn.execute(
                     """
                     SELECT chunk_id, document_id,

@@ -160,3 +160,93 @@ def test_vietocr_receives_upright_page_and_restores_pdf_rotation(rotation, fail)
         else:
             assert backend.extract(page, dpi=144) is expected
         assert page.rotation == rotation
+
+
+def test_ingestion_connects_vietocr_cell_level_fallback_for_slanet_ambiguous_cells(
+    tmp_path, monkeypatch
+):
+    pdf_path = tmp_path / "scan_merged_cols.pdf"
+    with pymupdf.open() as doc:
+        tmp_page = doc.new_page(width=400, height=200)
+        tmp_page.insert_text((20, 40), "Doanh thu 1.000 2.000")
+        img_bytes = tmp_page.get_pixmap(dpi=144).tobytes("png")
+    with pymupdf.open() as doc:
+        scan_page = doc.new_page(width=400, height=200)
+        scan_page.insert_image(scan_page.rect, stream=img_bytes)
+        doc.save(pdf_path)
+
+    class FakeVietOCR:
+        def __init__(self):
+            self.crop_calls = 0
+
+        def extract(self, _page, dpi=300):
+            return OCRResult(
+                [
+                    OCRLine("Doanh thu", [15, 25, 95, 45], 0.95),
+                    OCRLine("1.000 2.000", [145, 25, 275, 45], 0.88),
+                ]
+            )
+
+        def recognize_images(self, crops):
+            self.crop_calls += len(crops)
+            return [("1.000", 0.93), ("2.000", 0.91)]
+
+    def make_table_backend():
+        backend = SLANetTableBackend(dpi=144)
+        scale = 144 / 72.0
+        backend._engine = lambda _image: SimpleNamespace(
+            cell_bboxes=[
+                [
+                    [0, 0, int(100 * scale), int(40 * scale)],
+                    [int(100 * scale), 0, int(200 * scale), int(40 * scale)],
+                    [int(200 * scale), 0, int(300 * scale), int(40 * scale)],
+                ]
+            ],
+            logic_points=[[[0, 0, 0, 0], [0, 0, 1, 1], [0, 0, 2, 2]]],
+        )
+        return backend
+
+    monkeypatch.setattr(
+        "financial_rag.layout_detector.detect_heuristic_layout",
+        lambda _p: {"tables": [[10, 20, 310, 60]], "charts": []},
+    )
+
+    with pymupdf.open(pdf_path) as doc:
+        page = doc[0]
+        fake_ocr_on = FakeVietOCR()
+        loader_enabled = DocumentLoader(
+            ocr_enabled=True,
+            ocr_backend="vietocr",
+            table_backend="slanet_plus",
+            table_cell_ocr_fallback=True,
+            layout_backend="heuristic",
+            chart_extraction_enabled=False,
+        )
+        loader_enabled._vietocr = fake_ocr_on
+        loader_enabled._table_model = make_table_backend()
+        content_yes, _ = loader_enabled._extract_page(page)
+
+        assert fake_ocr_on.crop_calls == 2
+        assert [c.text for c in content_yes.structured_tables[0].cells] == [
+            "Doanh thu",
+            "1.000",
+            "2.000",
+        ]
+        assert any("cell-level OCR" in w for w in content_yes.warnings)
+
+        # Disabled flag keeps cells empty without calling recognize_images
+        fake_ocr_off = FakeVietOCR()
+        loader_disabled = DocumentLoader(
+            ocr_enabled=True,
+            ocr_backend="vietocr",
+            table_backend="slanet_plus",
+            table_cell_ocr_fallback=False,
+            layout_backend="heuristic",
+            chart_extraction_enabled=False,
+        )
+        loader_disabled._vietocr = fake_ocr_off
+        loader_disabled._table_model = make_table_backend()
+        content_no, _ = loader_disabled._extract_page(page)
+
+        assert fake_ocr_off.crop_calls == 0
+        assert [c.text for c in content_no.structured_tables[0].cells] == ["Doanh thu", "", ""]

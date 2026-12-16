@@ -1,8 +1,10 @@
+import re
 from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel
 
+from .financial_tables import canonical_metric_key
 from .models import FinancialFact
 
 CURRENCY_SCALES = {
@@ -12,9 +14,11 @@ CURRENCY_SCALES = {
     "nghìn": Decimal(1000),
     "nghin": Decimal(1000),
     "nghìn đồng": Decimal(1000),
+    "nghìn vnd": Decimal(1000),
     "triệu": Decimal(1000000),
     "trieu": Decimal(1000000),
     "triệu đồng": Decimal(1000000),
+    "triệu vnd": Decimal(1000000),
     "tỷ": Decimal(1000000000),
     "ty": Decimal(1000000000),
     "tỷ đồng": Decimal(1000000000),
@@ -22,7 +26,12 @@ CURRENCY_SCALES = {
     "nghìn tỷ": Decimal(1000000000000),
     "nghin ty": Decimal(1000000000000),
     "nghìn tỷ đồng": Decimal(1000000000000),
+    "nghìn tỷ vnd": Decimal(1000000000000),
 }
+
+_ORDERABLE_PERIOD_RE = re.compile(
+    r"^(?:(?:19|20)\d{2}(?:-(?:Q[1-4]|H[12]|9M|\d{2}-\d{2}))?)$"
+)
 
 
 class CalculationRequest(BaseModel):
@@ -35,6 +44,18 @@ def _unit_scale(unit: str | None) -> Decimal | None:
     if not unit:
         return None
     return CURRENCY_SCALES.get(" ".join(unit.casefold().split()))
+
+
+def _same_metric(left: FinancialFact, right: FinancialFact) -> bool:
+    if left.metric.casefold() == right.metric.casefold():
+        return True
+    lk = canonical_metric_key(
+        left.statement, left.metric_code, left.accounting_standard, left.metric
+    )
+    rk = canonical_metric_key(
+        right.statement, right.metric_code, right.accounting_standard, right.metric
+    )
+    return lk is not None and lk == rk
 
 
 def calculate(
@@ -71,11 +92,18 @@ def calculate(
     if operation in {"growth", "difference"}:
         left_period = left.period_label or str(left.period)
         right_period = right.period_label or str(right.period)
+        if not (
+            _ORDERABLE_PERIOD_RE.fullmatch(left_period)
+            and _ORDERABLE_PERIOD_RE.fullmatch(right_period)
+        ):
+            raise ValueError(
+                "Nhãn kỳ không thuộc định dạng chuẩn để so sánh thứ tự (cần dạng YYYY, YYYY-Qn hoặc YYYY-MM-DD)."
+            )
         if left.period_kind in {"quarter", "half_year", "nine_months"} and (
             left_period.split("-", 1)[-1] != right_period.split("-", 1)[-1]
         ):
             raise ValueError("Tăng trưởng cùng kỳ cần cùng quý.")
-        if left.metric.casefold() != right.metric.casefold() or left_period <= right_period:
+        if not _same_metric(left, right) or left_period <= right_period:
             raise ValueError("Cần cùng chỉ tiêu; fact bên trái thuộc năm sau fact bên phải.")
     elif (left.period_label or str(left.period)) != (right.period_label or str(right.period)):
         raise ValueError("Tỷ số cần hai chỉ tiêu cùng kỳ.")

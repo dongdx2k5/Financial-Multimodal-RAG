@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     ocr_detector_path: str | None = None
     table_backend: Literal["none", "slanet_plus", "colab_gpu"] = "none"
     table_model_path: str | None = None
+    table_cell_ocr_fallback: bool = True
 
     # Document Layout Analysis (separated from OCR_DETECTOR_PATH)
     layout_backend: Literal["none", "heuristic", "yolo", "colab_gpu"] = "none"
@@ -36,12 +37,16 @@ class Settings(BaseSettings):
     colab_gpu_url: str | None = None
     colab_api_token: str | None = None
     colab_timeout: float = 120.0
+    colab_lock_timeout: float = 3.0
     colab_ocr_enabled: bool = False
     colab_embeddings_enabled: bool = False
     colab_table_pipeline_enabled: bool = False
+    colab_table_engine: Literal["paddleocr_vl", "slanet_plus"] = "paddleocr_vl"
+    colab_vlm_recovery_enabled: bool = False
     colab_chart_enabled: bool = True
     colab_ocr_workers: int = 2
     colab_ocr_dpi: int = 200
+    colab_cache_tag: str | None = None
     extract_structured_table_facts: bool = False
     colab_allow_http_local: bool = True
 
@@ -55,6 +60,7 @@ class Settings(BaseSettings):
     # Relational / FTS / Vector storage backend: sqlite | postgres
     storage_backend: Literal["sqlite", "postgres"] = "sqlite"
     postgres_dsn: str | None = None
+    embedding_dim: int | None = None
 
     @property
     def index_dir(self) -> Path:

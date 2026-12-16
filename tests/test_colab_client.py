@@ -545,3 +545,592 @@ def test_comma_citations_and_server_page_ref_normalization():
     assert "[1]." in normalized
     assert "[1] [2]." in normalized
     assert validate_output(normalized, evidence) is None
+
+
+def test_multiline_validation_focused_evidence_and_citation_retry(tmp_path, monkeypatch):
+    from financial_rag.models import Chunk
+    from financial_rag.service import _focus_evidence_text
+
+    evidence = [
+        Evidence(chunk_id="a", source="a.pdf", page=3, text="TOTAL RESOURCES 522,213,704,761 VND", score=1),
+    ]
+    multiline = "Tổng tài sản là:\n522,213,704,761 VND [1]."
+    assert validate_output(multiline, evidence) is None
+
+    noisy = "\n".join(
+        [
+            "Digitally signed by Nguyen Van A",
+            "Address: 123 Example Street",
+            *([f"Filler line {i}" for i in range(40)]),
+            "TOTAL RESOURCES 440 522,213,704,761 570,065,623,278",
+        ]
+    )
+    focused = _focus_evidence_text("Tổng tài sản là bao nhiêu", noisy, max_chars=250)
+    assert "522,213,704,761" in focused
+    assert "Digitally signed" not in focused
+
+    svc = FinancialRAGService(
+        Settings(data_dir=tmp_path / "data", ocr_enabled=False, colab_gpu_url="https://x.trycloudflare.com")
+    )
+    svc.retriever.upsert(
+        [
+            Chunk(
+                id="c1",
+                document_id="doc1",
+                source="doc1.pdf",
+                page=3,
+                text="TOTAL RESOURCES 522,213,704,761 VND",
+            )
+        ]
+    )
+    calls = []
+
+    def fake_synthesize(settings, question, evidence_text):
+        calls.append(question)
+        if len(calls) == 1:
+            return "Tổng tài sản là 522,213,704,761 VND.", "Qwen2.5-VL", 0.2
+        return "Tổng tài sản là 522,213,704,761 VND [1].", "Qwen2.5-VL", 0.2
+
+    monkeypatch.setattr("financial_rag.colab_client.parse_intent", lambda *a, **k: {})
+    monkeypatch.setattr("financial_rag.colab_client.synthesize", fake_synthesize)
+    res = svc.ask("Tổng tài sản là bao nhiêu?", document_id="doc1", use_llm=True)
+    assert len(calls) == 2
+    assert res.mode == "llm"
+    assert "[1]." in res.answer
+
+
+def test_targeted_vlm_recovery_suggests_only_failed_rows_without_overwriting_values(
+    tmp_path, monkeypatch
+):
+    import pymupdf
+
+    from financial_rag.models import FinancialFact
+    from financial_rag.ocr_recovery import suggest_vlm_recovery_for_failed_checks
+    from financial_rag.quality import check_facts
+
+    pdf_path = tmp_path / "stmt.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=600, height=800)
+        page.insert_text((60, 200), "Doanh thu thuan 10 100")
+        page.insert_text((60, 230), "Gia von hang ban 11 40")
+        page.insert_text((60, 260), "Loi nhuan gop 20 60")
+        pdf.save(pdf_path)
+
+    facts = [
+        FinancialFact(
+            id="f10",
+            document_id="doc-rec",
+            chunk_id="c10",
+            source=str(pdf_path),
+            page=1,
+            metric="Doanh thu thuần",
+            metric_code="10",
+            statement="income",
+            value=100.0,
+            raw_value="100",
+            unit="VND",
+            period=2026,
+            period_label="2026-Q1",
+            period_kind="quarter",
+            scope="separate",
+            bbox=[50.0, 185.0, 450.0, 205.0],
+            confidence=0.7,
+        ),
+        FinancialFact(
+            id="f11",
+            document_id="doc-rec",
+            chunk_id="c11",
+            source=str(pdf_path),
+            page=1,
+            metric="Giá vốn hàng bán",
+            metric_code="11",
+            statement="income",
+            value=40.0,
+            raw_value="40",
+            unit="VND",
+            period=2026,
+            period_label="2026-Q1",
+            period_kind="quarter",
+            scope="separate",
+            bbox=[50.0, 215.0, 450.0, 235.0],
+            confidence=0.7,
+        ),
+        FinancialFact(
+            id="f20",
+            document_id="doc-rec",
+            chunk_id="c20",
+            source=str(pdf_path),
+            page=1,
+            metric="Lợi nhuận gộp",
+            metric_code="20",
+            statement="income",
+            value=50.0,  # Misread OCR value (true is 60)
+            raw_value="50",
+            unit="VND",
+            period=2026,
+            period_label="2026-Q1",
+            period_kind="quarter",
+            scope="separate",
+            bbox=[50.0, 245.0, 450.0, 265.0],
+            confidence=0.7,
+        ),
+        FinancialFact(
+            id="f280",
+            document_id="doc-rec",
+            chunk_id="c280",
+            source=str(pdf_path),
+            page=1,
+            metric="Tổng tài sản",
+            metric_code="280",
+            statement="balance",
+            value=500.0,
+            raw_value="500",
+            unit="VND",
+            period=2026,
+            period_label="2026-03-31",
+            period_kind="instant",
+            scope="separate",
+            bbox=[50.0, 400.0, 450.0, 420.0],
+            confidence=0.7,
+        ),
+        FinancialFact(
+            id="f440",
+            document_id="doc-rec",
+            chunk_id="c440",
+            source=str(pdf_path),
+            page=1,
+            metric="Tổng nguồn vốn",
+            metric_code="440",
+            statement="balance",
+            value=500.0,
+            raw_value="500",
+            unit="VND",
+            period=2026,
+            period_label="2026-03-31",
+            period_kind="instant",
+            scope="separate",
+            bbox=[50.0, 430.0, 450.0, 450.0],
+            confidence=0.7,
+        ),
+    ]
+    checks = check_facts(facts, accounting_standard="tt99")
+    assert any(c["status"] == "fail" and c["target_code"] == "20" for c in checks)
+    assert any(c["status"] == "pass" and c["target_code"] == "280" for c in checks)
+
+    sent_payloads = []
+
+    def fake_urlopen(req, timeout):
+        assert req.full_url.endswith("/v1/table/verify_rows")
+        assert req.get_header("Authorization") == "Bearer tok"
+        payload = json.loads(req.data.decode("utf-8"))
+        sent_payloads.append(payload)
+        return io.BytesIO(
+            json.dumps(
+                {
+                    "items": [
+                        {"metric_code": "10", "period_label": "2026-Q1", "raw_value": "100", "value": 100},
+                        {"metric_code": "11", "period_label": "2026-Q1", "raw_value": "40", "value": 40},
+                        {"metric_code": "20", "period_label": "2026-Q1", "raw_value": "60", "value": 60},
+                    ]
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr("financial_rag.colab_client.urlopen", fake_urlopen)
+    cfg = Settings(
+        _env_file=None,
+        colab_gpu_url="https://demo.trycloudflare.com",
+        colab_api_token="tok",
+    )
+    suggestions, warnings = suggest_vlm_recovery_for_failed_checks(pdf_path, facts, checks, cfg)
+    assert not warnings
+    assert len(sent_payloads) == 1
+    sent_codes = {r["metric_code"] for r in sent_payloads[0]["rows"]}
+    # Only failed income rows are sent; passing balance rows (280, 440) are excluded.
+    assert sent_codes == {"10", "11", "20"}
+
+    # Only differing value (f20: 50 -> 60) gets a suggestion; f20.value & quality stay untouched!
+    assert list(suggestions) == ["f20"]
+    f20 = next(f for f in facts if f.id == "f20")
+    assert f20.value == 50.0
+    assert f20.raw_value == "50"
+    assert f20.quality == "needs_review"
+    assert f20.suggested_value == 60.0
+    assert f20.suggested_raw_value == "60"
+    assert "Colab VLM" in (f20.suggestion_note or "")
+
+
+def test_colab_server_verify_table_rows_endpoint(monkeypatch):
+    import base64
+    import sys
+    from types import ModuleType
+
+    from scripts import colab_gpu_server as server
+
+    class _FakePILImage:
+        width = 200
+        height = 100
+
+        def convert(self, _mode):
+            return self
+
+    if "PIL" not in sys.modules:
+        fake_pil = ModuleType("PIL")
+        fake_image_mod = ModuleType("PIL.Image")
+        fake_image_mod.open = lambda _bio: _FakePILImage()
+        fake_pil.Image = fake_image_mod
+        monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+        monkeypatch.setitem(sys.modules, "PIL.Image", fake_image_mod)
+        b64 = base64.b64encode(b"fake-jpg").decode("ascii")
+    else:
+        from PIL import Image
+
+        img = Image.new("RGB", (200, 100), color="white")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    monkeypatch.setattr(
+        server,
+        "_run_vlm",
+        lambda _msgs, **_kwargs: json.dumps(
+            {
+                "items": [
+                    {
+                        "metric_code": "20",
+                        "period_label": "2026-Q1",
+                        "raw_value": "60",
+                        "value": 60,
+                        "confidence_note": "Rõ nét",
+                    }
+                ]
+            }
+        ),
+    )
+    res = server.verify_table_rows(
+        server.TableVerifyRowsRequest(
+            image_base64=b64,
+            statement="income",
+            rows=[
+                server.TargetRowSpec(
+                    metric_code="20",
+                    metric="Lợi nhuận gộp",
+                    period_label="2026-Q1",
+                    current_raw_value="50",
+                )
+            ],
+        )
+    )
+    assert len(res["items"]) == 1
+    assert res["items"][0]["raw_value"] == "60"
+    assert res["items"][0]["value"] == 60
+
+
+def test_colab_lock_timeout_waits_for_concurrent_call_and_server_prompt_forbids_rounding(
+    monkeypatch,
+):
+    import threading
+    import time
+
+    from financial_rag import colab_client
+    from scripts import colab_gpu_server as server
+
+    captured_messages = []
+
+    def fake_run_vlm(messages, **_kwargs):
+        captured_messages.append(messages)
+        return "Doanh thu thuần là 13.217.639.635.987 VND [1]."
+
+    monkeypatch.setattr(server, "_run_vlm", fake_run_vlm)
+    server_res = server.synthesize(
+        server.SynthesizeRequest(
+            question="Doanh thu thuần?",
+            evidence="[1] Trang 10: Doanh thu thuần 13.217.639.635.987 VND",
+        )
+    )
+    assert "13.217.639.635.987" in server_res["answer"]
+    sys_prompt = captured_messages[0][0]["content"]
+    assert "NGUYÊN VĂN" in sys_prompt
+    assert "13.217.639.635.987" in sys_prompt
+
+    monkeypatch.setattr(
+        colab_client,
+        "urlopen",
+        lambda *a, **k: io.BytesIO(
+            json.dumps({"answer": "Doanh thu 100 VND [1].", "model": "qwen", "elapsed_seconds": 0.1}).encode()
+        ),
+    )
+
+    colab_client._generation_lock.acquire()
+    release_timer = threading.Timer(0.06, colab_client._generation_lock.release)
+    release_timer.start()
+    try:
+        t0 = time.perf_counter()
+        ans, model, _ = synthesize(
+            Settings(_env_file=None, colab_gpu_url="https://demo.trycloudflare.com", colab_lock_timeout=0.5),
+            "Doanh thu?",
+            "[1] Doanh thu 100 VND",
+        )
+        elapsed = time.perf_counter() - t0
+        assert ans == "Doanh thu 100 VND [1]."
+        assert model == "qwen"
+        assert elapsed >= 0.04
+    finally:
+        release_timer.cancel()
+        if colab_client._generation_lock.locked():
+            colab_client._generation_lock.release()
+
+
+def test_colab_paddleocr_vl_table_parse_fp16_vram_budget_and_fallback(monkeypatch):
+    import base64
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import numpy as np
+
+    from scripts import colab_gpu_server as server
+
+    class _FakePILImage:
+        def __init__(self, width=400, height=300):
+            self.width = width
+            self.height = height
+
+        def convert(self, _mode):
+            return self
+
+        def crop(self, box):
+            return _FakePILImage(max(1, box[2] - box[0]), max(1, box[3] - box[1]))
+
+        def resize(self, size, *_args):
+            return _FakePILImage(size[0], size[1])
+
+        def __array__(self, dtype=None):
+            return np.zeros((self.height, self.width, 3), dtype=dtype or np.uint8)
+
+    if "PIL" not in sys.modules:
+        fake_pil = ModuleType("PIL")
+        fake_image_mod = ModuleType("PIL.Image")
+        fake_image_mod.open = lambda _bio: _FakePILImage()
+        fake_pil.Image = fake_image_mod
+        monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+        monkeypatch.setitem(sys.modules, "PIL.Image", fake_image_mod)
+        b64 = base64.b64encode(b"fake-jpg").decode("ascii")
+    else:
+        from PIL import Image
+
+        img = Image.new("RGB", (400, 300), color="white")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    # Reset cached model state safely for this test.
+    for slot in ("vlm", "processor", "paddle_vl", "paddle_processor", "embedder", "doclayout", "slanet"):
+        monkeypatch.setitem(server._STATE, slot, None)
+    monkeypatch.setenv("COLAB_TABLE_ENGINE", "paddleocr_vl")
+    monkeypatch.setenv("COLAB_OFFLOAD_IDLE_MODELS", "true")
+
+    # 1. Verify _get_paddle_vl uses fp16 + sdpa->eager fallback + VRAM eviction of idle Qwen VLM.
+    class _FakeTensor:
+        def __init__(self, shape=(1, 4), floating=False):
+            self.shape = shape
+            self._floating = floating
+            self.moved_dtype = None
+
+        def is_floating_point(self):
+            return self._floating
+
+        def to(self, *args, **kwargs):
+            self.moved_dtype = kwargs.get("dtype")
+            return self
+
+        def __getitem__(self, item):
+            if isinstance(item, slice):
+                return _FakeTensor((max(1, self.shape[0]),), self._floating)
+            return self
+
+    class _FakeBatch(dict):
+        def to(self, *_args, **_kwargs):
+            return self
+
+    loaded_calls = []
+
+    class _FakePaddleModel:
+        device = "cuda:0"
+        dtype = "float16"
+
+        def to(self, _dev):
+            return self
+
+        def eval(self):
+            return self
+
+        def generate(self, **_kwargs):
+            return [_FakeTensor((1, 10))]
+
+    class _FakePaddleProcessor:
+        def apply_chat_template(self, _msgs, tokenize=False, add_generation_prompt=True):
+            assert not tokenize and add_generation_prompt
+            return "<prompt>"
+
+        def __call__(self, text=None, images=None, padding=True, return_tensors="pt"):
+            return _FakeBatch(
+                {
+                    "input_ids": _FakeTensor((1, 4), floating=False),
+                    "pixel_values": _FakeTensor((1, 3, 28, 28), floating=True),
+                }
+            )
+
+        def decode(self, _ids, skip_special_tokens=True):
+            assert skip_special_tokens is False
+            return (
+                "<otsl>"
+                "<fcel>Chỉ tiêu<fcel>Kỳ báo cáo<lcel><nl>"
+                "<ucel><fcel>2026<fcel>2025<nl>"
+                "<fcel>Doanh thu thuần<fcel>1.500<fcel>1.200<nl>"
+                "</otsl><|im_end|>"
+            )
+
+    def fake_from_pretrained(_model_id, **kwargs):
+        loaded_calls.append(kwargs)
+        if kwargs.get("attn_implementation") == "sdpa":
+            raise ValueError("sdpa unsupported on test GPU")
+        assert kwargs.get("attn_implementation") == "eager"
+        assert kwargs.get("torch_dtype") == "float16"
+        return _FakePaddleModel()
+
+    class _CtxNoGrad:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *args):
+            return False
+
+    fake_torch = ModuleType("torch")
+    fake_torch.float16 = "float16"
+    fake_torch.float32 = "float32"
+    fake_torch.inference_mode = lambda: _CtxNoGrad()
+    fake_torch.cuda = SimpleNamespace(is_available=lambda: True, empty_cache=lambda: None)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    fake_transformers = ModuleType("transformers")
+    fake_transformers.AutoProcessor = SimpleNamespace(
+        from_pretrained=lambda *_a, **_k: _FakePaddleProcessor()
+    )
+    fake_transformers.AutoModelForImageTextToText = SimpleNamespace(
+        from_pretrained=fake_from_pretrained
+    )
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    fake_st_calls = []
+
+    class _FakeST:
+        def __init__(self, model_id, **kwargs):
+            fake_st_calls.append((model_id, kwargs))
+
+        def half(self):
+            return self
+
+    fake_st_mod = ModuleType("sentence_transformers")
+    fake_st_mod.SentenceTransformer = _FakeST
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_st_mod)
+
+    # Simulate tight VRAM (2.0 GB free) with idle Qwen VLM loaded -> should evict Qwen before loading PaddleOCR-VL!
+    gpu_state = {"free_gb": 14.0}
+    monkeypatch.setattr(
+        server,
+        "_gpu_info",
+        lambda: {
+            "available": True,
+            "name": "Tesla T4",
+            "vram_free_gb": gpu_state["free_gb"],
+            "vram_total_gb": 15.0,
+        },
+    )
+
+    emb = server._get_embedder()
+    assert emb is not None
+    assert fake_st_calls[0][1]["model_kwargs"] == {"torch_dtype": "float16"}
+
+    monkeypatch.setitem(server._STATE, "vlm", object())
+    monkeypatch.setitem(server._STATE, "processor", object())
+    gpu_state["free_gb"] = 2.0
+
+    class _FakeDetBoxes:
+        xyxy = SimpleNamespace(cpu=lambda: SimpleNamespace(numpy=lambda: np.array([[20.0, 40.0, 380.0, 220.0]])))
+        cls = SimpleNamespace(cpu=lambda: SimpleNamespace(numpy=lambda: np.array([5])))
+
+        def __len__(self):
+            return 1
+
+    class _FakeDocLayout:
+        def predict(self, *_args, **_kwargs):
+            return [SimpleNamespace(names={5: "table", 3: "figure"}, boxes=_FakeDetBoxes())]
+
+    class _FakeOCRDet:
+        def __call__(self, _bgr, **_kwargs):
+            return ([[[30, 50], [150, 50], [150, 75], [30, 75]]], None)
+
+    class _FakeVietOCR:
+        def predict_batch(self, crops):
+            return ["Doanh thu thuần" for _ in crops]
+
+    monkeypatch.setattr(server, "_get_doclayout", lambda: _FakeDocLayout())
+    monkeypatch.setitem(server._STATE, "ocr", _FakeOCRDet())
+    monkeypatch.setitem(server._STATE, "vietocr", _FakeVietOCR())
+
+    res = server.parse_page(server.ImageRequest(image_base64=b64))
+    assert server._STATE["vlm"] is None  # Idle Qwen VLM was evicted to protect T4 VRAM
+    assert server._STATE["paddle_vl"] is not None
+    assert len(loaded_calls) == 2  # tried sdpa then fell back cleanly to eager
+
+    assert len(res["structured_tables"]) == 1
+    st = res["structured_tables"][0]
+    assert st["engine"] == "paddleocr_vl_1.8"
+    by_pos = {(c["row"], c["col"]): c for c in st["cells"]}
+    assert by_pos[(0, 0)]["row_span"] == 2
+    assert by_pos[(0, 1)]["col_span"] == 2
+    assert by_pos[(2, 0)]["text"] == "Doanh thu thuần"
+    # Unique in-table text match attached OCR bbox to "Doanh thu thuần", while others stay None
+    assert by_pos[(2, 0)]["bbox"] == [30.0, 50.0, 150.0, 75.0]
+    assert by_pos[(2, 1)]["bbox"] is None
+
+    h = server.health()
+    assert h["table_engine"] == "paddleocr_vl"
+    assert h["models"]["paddle_vl"] == "PaddlePaddle/PaddleOCR-VL-1.8"
+    assert h["models"]["paddle_vl_loaded"] is True
+
+    # 2. If PaddleOCR-VL raises error, /v1/page/parse safely falls back to SLANet_plus with warning.
+    monkeypatch.setattr(
+        server, "_run_paddle_vl_table", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("OOM"))
+    )
+
+    class _FakeSLANet:
+        def __call__(self, _bgr):
+            return SimpleNamespace(
+                cell_bboxes=[[[5, 5, 160, 40], [160, 5, 340, 40]]],
+                logic_points=[[[0, 0, 0, 0], [0, 0, 1, 1]]],
+            )
+
+    monkeypatch.setitem(server._STATE, "slanet", _FakeSLANet())
+    fallback_res = server.parse_page(server.ImageRequest(image_base64=b64))
+    assert fallback_res["structured_tables"][0]["engine"] == "slanet_plus"
+    assert any("fallback sang SLANet_plus" in w for w in fallback_res["warnings"])
+
+    # 3. Verify valid notebook JSON after Phase B edits.
+    from pathlib import Path
+
+    nb_path = Path(__file__).resolve().parents[1] / "colab_gpu_worker.ipynb"
+    nb_data = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_lines = [
+        ln
+        for cell in nb_data["cells"]
+        if cell.get("cell_type") == "code"
+        for ln in "".join(cell.get("source", [])).splitlines()
+        if not ln.lstrip().startswith("#")
+    ]
+    code_src = "\n".join(code_lines)
+    assert "PaddlePaddle/PaddleOCR-VL-1.8" in code_src
+    assert "paddlepaddle-gpu" not in code_src.lower()
+    assert "paddlepaddle/" in code_src.lower()
+    assert '"paddleocr"' not in code_src.lower()
+

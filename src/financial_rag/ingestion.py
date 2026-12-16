@@ -38,6 +38,7 @@ class DocumentLoader:
         detector_path=None,
         table_backend="none",
         table_model_path=None,
+        table_cell_ocr_fallback=True,
         layout_backend="none",
         layout_model_path=None,
         layout_format="auto",
@@ -62,6 +63,7 @@ class DocumentLoader:
         self.detector_path = detector_path
         self.table_backend = table_backend
         self.table_model_path = table_model_path
+        self.table_cell_ocr_fallback = table_cell_ocr_fallback
         self.layout_backend = layout_backend
         self.layout_model_path = layout_model_path
         self.layout_format = layout_format
@@ -83,7 +85,7 @@ class DocumentLoader:
             return [str(p), stat.st_size, stat.st_mtime_ns]
 
         config = [
-            "v6-layout-charts",
+            "v7-otsl-table",
             self.ocr_enabled,
             self.ocr_language,
             self.ocr_backend,
@@ -94,6 +96,7 @@ class DocumentLoader:
             identity(self.detector_path),
             self.table_backend,
             identity(self.table_model_path),
+            self.table_cell_ocr_fallback,
             self.layout_backend,
             identity(self.layout_model_path),
             self.layout_format,
@@ -103,6 +106,13 @@ class DocumentLoader:
             int(getattr(self.colab_settings, "colab_ocr_dpi", 200) or 200)
             if self.colab_settings
             else 200,
+            getattr(self.colab_settings, "colab_table_engine", None)
+            if self.colab_settings
+            else None,
+            bool(self.colab_settings and getattr(self.colab_settings, "colab_chart_enabled", True)),
+            getattr(self.colab_settings, "colab_cache_tag", None)
+            if self.colab_settings
+            else None,
         ]
         return hashlib.sha256(json.dumps(config).encode()).hexdigest()[:20]
 
@@ -258,12 +268,12 @@ class DocumentLoader:
             mapped_cells = []
             for cell in tbl.get("cells", []):
                 raw_cell_box = cell.get("bbox")
-                if not raw_cell_box:
-                    continue
-                cell_box = cls._safe_pixel_box_to_pdf(raw_cell_box, page, scale, origin)
-                if cell_box is None:
-                    skipped_regions += 1
-                    continue
+                if raw_cell_box is not None:
+                    cell_box = cls._safe_pixel_box_to_pdf(raw_cell_box, page, scale, origin)
+                    if cell_box is None:
+                        skipped_regions += 1
+                else:
+                    cell_box = None
                 mapped_cells.append(
                     {
                         "row": int(cell["row"]),
@@ -532,7 +542,20 @@ class DocumentLoader:
                 if self._table_model is None:
                     self._table_model = SLANetTableBackend(model_path=self.table_model_path)
                 lines = spans or [OCRSpan(text=w[4], bbox=list(w[:4])) for w in words]
-                found = self._table_model.extract_tables(page, lines, regions=table_bboxes or None)
+                cell_recognizer = None
+                if (
+                    self.table_cell_ocr_fallback
+                    and engine == "vietocr"
+                    and self._vietocr is not None
+                    and hasattr(self._vietocr, "recognize_images")
+                ):
+                    cell_recognizer = self._vietocr
+                found = self._table_model.extract_tables(
+                    page,
+                    lines,
+                    regions=table_bboxes or None,
+                    cell_recognizer=cell_recognizer,
+                )
                 content.structured_tables = [StructuredTable.model_validate(t) for t in found]
                 for table in content.structured_tables:
                     content.warnings.extend(table.warnings)
@@ -564,7 +587,7 @@ class DocumentLoader:
             pages = self._load_text(path)
         else:
             raise ValueError(f"Unsupported file type: {suffix}")
-        from .financial_tables import fold
+        from .financial_tables import detect_accounting_standard, fold
 
         title = fold(" ".join(p.text[:450] for p in pages[:12])).replace(" ", "")
         scope = (
@@ -572,6 +595,7 @@ class DocumentLoader:
             if "rieng" in title
             else ("consolidated" if "hopnhat" in title else "unknown")
         )
+        accounting_standard = detect_accounting_standard(pages, year=year)
         return Document(
             id=_stable_id("v4", file_digest, ticker, year),
             source=str(path),
@@ -580,6 +604,7 @@ class DocumentLoader:
             pages=pages,
             name=path.name,
             scope=scope,
+            accounting_standard=accounting_standard,
         )
 
     def _load_pdf(self, path: Path, progress=None, *, file_digest: str | None = None) -> list[PageContent]:
@@ -711,20 +736,73 @@ class Chunker:
         self.overlap = overlap
 
     def split(self, document: Document) -> list[Chunk]:
-        from .financial_tables import extract_statement
+        from .financial_tables import detect_accounting_standard, extract_statement, fold
+        from .graph import _NOTE_HEADING_RE, _normalize_note_ref
+
+        doc_std = (
+            document.accounting_standard
+            if document.accounting_standard in {"tt99", "tt200"}
+            else detect_accounting_standard(document)
+        )
+        effective_doc = (
+            document
+            if doc_std == document.accounting_standard
+            else document.model_copy(update={"accounting_standard": doc_std})
+        )
 
         chunks: list[Chunk] = []
-        stitch_context: dict = {}
+        stitch_context: dict = {"accounting_standard": doc_std} if doc_std in {"tt99", "tt200"} else {}
+        in_note_section = False
+        active_note_ref: str | None = None
         for page in document.pages:
+            clean = re.sub(r"\s+", " ", page.text).strip()
+            folded_page = fold(clean).replace(" ", "")
+            if any(
+                marker in folded_page
+                for marker in (
+                    "banthuyetminh",
+                    "thuyetminhbaocaotaichinh",
+                    "notestothefinancialstatements",
+                    "notestofinancialstatements",
+                )
+            ):
+                in_note_section = True
+            page_initial_note_ref = active_note_ref
+            note_refs = {}
+            if in_note_section:
+                for match in _NOTE_HEADING_RE.finditer(clean):
+                    ref = _normalize_note_ref(match.group("ref"))
+                    if ref:
+                        note_refs[match.start()] = ref
+                if note_refs:
+                    active_note_ref = note_refs[max(note_refs)]
+            note_heading_positions = sorted(note_refs)
+
+            def note_ref_at(
+                position: int,
+                end_position: int | None = None,
+                refs: dict[int, str] = note_refs,
+                positions: list[int] = note_heading_positions,
+                initial_ref: str | None = page_initial_note_ref,
+            ) -> str | None:
+                candidates = [p for p in positions if p <= position]
+                if candidates:
+                    return refs[candidates[-1]]
+                if positions and end_position is not None and positions[0] < end_position:
+                    return refs[positions[0]]
+                return initial_ref
+
             if page.ocr_engine == "vietocr":
                 # Whole-line OCR recognizers can span multiple numeric columns; keep as evidence only.
                 rows, warnings = [], [
                     f"{page.ocr_engine}: chỉ truy xuất bằng chứng; chưa tạo dữ kiện để tính toán."
                 ]
             else:
-                rows, warnings = extract_statement(page, document, context=stitch_context)
+                rows, warnings = extract_statement(page, effective_doc, context=stitch_context)
             for row in rows:
                 row.ocr_engine = page.ocr_engine
+                if row.accounting_standard == "unknown" and doc_std in {"tt99", "tt200"}:
+                    row.accounting_standard = doc_std
             chunks.extend(rows)
             page.warnings.extend(warnings)
             units = set(
@@ -749,8 +827,10 @@ class Chunker:
                         table_unit=table_unit,
                         bbox=page.table_bboxes[index] if index < len(page.table_bboxes) else None,
                         scope=document.scope,
+                        note_ref=note_ref_at(0, len(clean)),
                         extraction_method=page.extraction_method,
                         ocr_engine=page.ocr_engine,
+                        accounting_standard=doc_std,
                     )
                 )
             for index, table in enumerate(page.structured_tables):
@@ -777,11 +857,13 @@ class Chunker:
                             table=grid or None,
                             table_unit=table_unit or detect_table_unit(page.text),
                             scope=document.scope,
+                            note_ref=note_ref_at(0, len(clean)),
                             bbox=table.bbox,
                             extraction_method=page.extraction_method,
                             ocr_engine=page.ocr_engine,
                             table_structure_engine=table.engine,
                             table_cells=table.cells,
+                            accounting_standard=doc_std,
                         )
                     )
             for index, chart in enumerate(page.chart_results):
@@ -798,12 +880,13 @@ class Chunker:
                             ticker=document.ticker,
                             year=document.year,
                             scope=document.scope,
+                            note_ref=note_ref_at(0, len(clean)),
                             bbox=raw_chunk.get("bbox"),
                             extraction_method="chart",
                             chart_points=chart.get("data_points", []),
+                            accounting_standard=doc_std,
                         )
                     )
-            clean = re.sub(r"\s+", " ", page.text).strip()
             start = 0
             while start < len(clean):
                 end = min(start + self.size, len(clean))
@@ -824,8 +907,10 @@ class Chunker:
                             ticker=document.ticker,
                             year=document.year,
                             scope=document.scope,
+                            note_ref=note_ref_at(start, end),
                             extraction_method=page.extraction_method,
                             ocr_engine=page.ocr_engine,
+                            accounting_standard=doc_std,
                         )
                     )
                 if end >= len(clean):

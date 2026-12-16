@@ -3,6 +3,7 @@
 from collections import Counter
 
 from .calculator import calculate
+from .financial_tables import fold, infer_standard_from_facts, resolve_code_for_standard
 from .models import FinancialFact
 
 CARDS = [
@@ -12,15 +13,42 @@ CARDS = [
     ("balance", "400"),
     ("cashflow", "20"),
     ("cashflow", "70"),
+    ("income", "22"),
+    ("income", "23"),
+    ("income", "24"),
 ]
 
 
-def summarize(raw_facts, checks):
+def summarize(raw_facts, checks, accounting_standard: str | None = None):
     facts = [FinancialFact.model_validate(f) for f in raw_facts]
+    std = (
+        accounting_standard
+        if accounting_standard in {"tt99", "tt200"}
+        else infer_standard_from_facts(facts)
+    )
     cards = []
-    for statement, code in CARDS:
+    for base_statement, base_code in CARDS:
+        if std in {"tt99", "tt200"}:
+            resolved = resolve_code_for_standard(
+                base_statement, base_code, std, source_standard="tt99"
+            )
+            if not resolved:
+                continue
+            statement, code = resolved
+            pool = [f for f in facts if f.statement == statement and f.metric_code == code]
+        else:
+            statement, code = base_statement, base_code
+            pool = [f for f in facts if f.statement == statement and f.metric_code == code]
+            if not pool and (base_statement, base_code) == ("balance", "280"):
+                pool = [
+                    f
+                    for f in facts
+                    if f.statement == "balance"
+                    and f.metric_code == "270"
+                    and any(tok in fold(f.metric) for tok in ("tong", "total"))
+                ]
         candidates = sorted(
-            [f for f in facts if f.statement == statement and f.metric_code == code],
+            pool,
             key=lambda f: f.period_label or "",
             reverse=True,
         )

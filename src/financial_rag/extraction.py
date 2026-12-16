@@ -116,6 +116,7 @@ class FinancialFactExtractor:
                         extraction_method="chart",
                         confidence=0.70,
                         quality="unverified",
+                        accounting_standard=chunk.accounting_standard,
                     )
                 )
             return chart_facts
@@ -123,7 +124,7 @@ class FinancialFactExtractor:
             return [
                 FinancialFact(
                     id=hashlib.sha1(f"{chunk.id}|{row['period_label']}".encode()).hexdigest()[:16],
-                    **row,
+                    **{"accounting_standard": chunk.accounting_standard, **row},
                     document_id=chunk.document_id,
                     ticker=chunk.ticker,
                     scope=chunk.scope,
@@ -172,6 +173,7 @@ class FinancialFactExtractor:
                     bbox=chunk.bbox,
                     extraction_method=chunk.extraction_method,
                     confidence=0.65,
+                    accounting_standard=chunk.accounting_standard,
                 )
             )
         return facts
@@ -227,6 +229,7 @@ class FinancialFactExtractor:
                         extraction_method=chunk.extraction_method,
                         ticker=chunk.ticker,
                         confidence=0.7,
+                        accounting_standard=chunk.accounting_standard,
                     )
                 )
         return facts

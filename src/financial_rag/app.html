@@ -116,7 +116,7 @@
         </div>
 
         <div class="card">
-          <h3>Tỷ số tài chính & Kiểm tra công thức Thông tư 200</h3>
+          <h3>Tỷ số tài chính & Kiểm tra công thức kế toán (TT99 / TT200)</h3>
           <div id="ratiosList" style="margin-bottom:10px;"></div>
           <pre id="quality" class="status-pre"></pre>
         </div>
@@ -146,8 +146,11 @@
             <select id="cmpMetric">
               <option value="income:10">Doanh thu thuần (KQKD 10)</option>
               <option value="income:60">Lợi nhuận sau thuế (KQKD 60)</option>
-              <option value="balance:280">Tổng tài sản (CĐKT 280)</option>
+              <option value="balance:280" data-canonical="total_assets">Tổng tài sản (CĐKT 270/280)</option>
               <option value="balance:400">Vốn chủ sở hữu (CĐKT 400)</option>
+              <option value="income:22" data-canonical="financial_income">Doanh thu tài chính (KQKD 21/22)</option>
+              <option value="income:23" data-canonical="financial_expenses">Chi phí tài chính (KQKD 22/23)</option>
+              <option value="income:24" data-canonical="interest_expenses">Chi phí lãi vay (KQKD 23/24)</option>
               <option value="cashflow:20">Dòng tiền kinh doanh (LCTT 20)</option>
             </select>
             <select id="cmpOp" style="max-width:150px">
@@ -164,7 +167,11 @@
       <!-- TAB 3: Bảng số liệu & Human-in-the-loop -->
       <section id="tab-facts" class="tab-panel">
         <div class="card">
-          <h2>Số liệu đã trích xuất & Xác minh thủ công</h2>
+          <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+            <h2 style="margin:0">Số liệu đã trích xuất & Xác minh thủ công</h2>
+            <button id="recoverVlmBtn" class="secondary sm" type="button" style="flex:0 0 auto;">Đề xuất sửa lỗi (Colab VLM)</button>
+          </div>
+          <pre id="vlmRecoverStatus" class="status-pre" style="margin-bottom:6px;"></pre>
           <div class="row">
             <input id="filter" placeholder="Lọc tên chỉ tiêu hoặc kỳ…">
             <select id="stmtFilter" style="max-width:160px">
@@ -196,6 +203,14 @@
               <tbody id="facts"></tbody>
             </table>
           </div>
+        </div>
+
+        <div class="card">
+          <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+            <h2 style="margin:0">Bảng trích xuất (Structured Tables)</h2>
+            <span id="tablesCount" class="badge neutral">0 bảng</span>
+          </div>
+          <div id="extractedTables" class="extracted-tables"></div>
         </div>
       </section>
 

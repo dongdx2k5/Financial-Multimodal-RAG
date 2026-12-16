@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -30,12 +31,19 @@ app = FastAPI(title="Colab GPU Worker — Multimodal RAG Financial", version="0.
 
 API_TOKEN = os.environ.get("COLAB_API_TOKEN", "").strip()
 VLM_MODEL_ID = os.environ.get("COLAB_VLM_MODEL", "Qwen/Qwen2.5-VL-3B-Instruct")
+PADDLE_VL_MODEL_ID = os.environ.get("COLAB_PADDLE_VL_MODEL", "PaddlePaddle/PaddleOCR-VL-1.8")
 EMBED_MODEL_ID = os.environ.get("COLAB_EMBED_MODEL", "BAAI/bge-m3")
+TABLE_ENGINE = os.environ.get("COLAB_TABLE_ENGINE", "paddleocr_vl").strip().lower() or "paddleocr_vl"
+PADDLE_VL_MAX_PIXELS = max(65536, int(os.environ.get("COLAB_PADDLE_VL_MAX_PIXELS", "1003520")))
+PADDLE_VL_MAX_SIDE = max(512, int(os.environ.get("COLAB_PADDLE_VL_MAX_SIDE", "1600")))
+OFFLOAD_IDLE_MODELS = os.environ.get("COLAB_OFFLOAD_IDLE_MODELS", "true").lower() in {"1", "true", "yes"}
 USE_4BIT = os.environ.get("COLAB_4BIT", "true").lower() in {"1", "true", "yes"}
 
 _STATE: dict[str, Any] = {
     "vlm": None,
     "processor": None,
+    "paddle_vl": None,
+    "paddle_processor": None,
     "embedder": None,
     "ocr": None,
     "doclayout": None,
@@ -89,6 +97,19 @@ class ImageRequest(BaseModel):
     title: str = ""
 
 
+class TargetRowSpec(BaseModel):
+    metric_code: str
+    metric: str
+    period_label: str | None = None
+    current_raw_value: str | None = None
+
+
+class TableVerifyRowsRequest(BaseModel):
+    image_base64: str
+    rows: list[TargetRowSpec]
+    statement: str | None = None
+
+
 def _gpu_info() -> dict[str, Any]:
     try:
         import torch
@@ -106,12 +127,63 @@ def _gpu_info() -> dict[str, Any]:
         return {"available": False, "name": "unknown"}
 
 
+def _release_cuda_cache() -> None:
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+
+def _release_state_model(slot: str) -> None:
+    model_obj = _STATE.get(slot)
+    if model_obj is None:
+        return
+    _STATE[slot] = None
+    if slot == "vlm":
+        _STATE["processor"] = None
+    elif slot == "paddle_vl":
+        _STATE["paddle_processor"] = None
+    del model_obj
+
+
+def _ensure_vram_budget(min_free_gb: float = 3.5, *, keep: set[str] | None = None) -> list[str]:
+    offload_enabled = os.environ.get(
+        "COLAB_OFFLOAD_IDLE_MODELS", "true" if OFFLOAD_IDLE_MODELS else "false"
+    ).lower() in {"1", "true", "yes"}
+    if not offload_enabled:
+        return []
+    gpu = _gpu_info()
+    if not gpu.get("available"):
+        return []
+    free_gb = float(gpu.get("vram_free_gb") or 0.0)
+    if free_gb >= min_free_gb:
+        return []
+    keep_set = keep or set()
+    evicted: list[str] = []
+    for slot in ("vlm", "paddle_vl", "embedder", "doclayout", "vietocr"):
+        if slot in keep_set or _STATE.get(slot) is None:
+            continue
+        _release_state_model(slot)
+        evicted.append(slot)
+        _release_cuda_cache()
+        if float(_gpu_info().get("vram_free_gb") or 0.0) >= min_free_gb:
+            break
+    if evicted:
+        logging.getLogger(__name__).info("VRAM budget evicted idle models: %s", ", ".join(evicted))
+    return evicted
+
+
 def _get_vlm():
     if _STATE["vlm"] is not None:
         return _STATE["vlm"], _STATE["processor"]
     import torch
     from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
 
+    _ensure_vram_budget(min_free_gb=4.0, keep={"vlm"})
     kwargs: dict[str, Any] = {"device_map": "auto", "torch_dtype": torch.float16}
     if USE_4BIT:
         from transformers import BitsAndBytesConfig
@@ -129,31 +201,70 @@ def _get_vlm():
     return model, processor
 
 
+def _get_paddle_vl():
+    if _STATE["paddle_vl"] is not None and _STATE["paddle_processor"] is not None:
+        return _STATE["paddle_vl"], _STATE["paddle_processor"]
+    import torch
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+
+    _ensure_vram_budget(min_free_gb=4.0, keep={"paddle_vl", "doclayout", "vietocr"})
+    model_id = os.environ.get("COLAB_PADDLE_VL_MODEL", PADDLE_VL_MODEL_ID).strip() or PADDLE_VL_MODEL_ID
+    use_cuda = bool(_gpu_info().get("available"))
+    dtype = torch.float16 if use_cuda else torch.float32
+    processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+    model = None
+    last_exc: Exception | None = None
+    for attn_impl in ("sdpa", "eager"):
+        try:
+            model = AutoModelForImageTextToText.from_pretrained(
+                model_id,
+                torch_dtype=dtype,
+                attn_implementation=attn_impl,
+                trust_remote_code=True,
+            )
+            break
+        except (ImportError, NotImplementedError, RuntimeError, ValueError, TypeError) as exc:
+            last_exc = exc
+    if model is None:
+        assert last_exc is not None
+        raise last_exc
+    if use_cuda and hasattr(model, "to"):
+        model = model.to("cuda")
+    if hasattr(model, "eval"):
+        model.eval()
+    _STATE["paddle_vl"] = model
+    _STATE["paddle_processor"] = processor
+    return model, processor
+
+
 def _get_embedder():
     if _STATE["embedder"] is not None:
         return _STATE["embedder"]
+    import torch
     from sentence_transformers import SentenceTransformer
 
+    _ensure_vram_budget(min_free_gb=2.5, keep={"embedder"})
     device = "cuda" if _gpu_info().get("available") else "cpu"
-    model = SentenceTransformer(EMBED_MODEL_ID, device=device)
+    kwargs: dict[str, Any] = {"device": device}
+    if device == "cuda":
+        kwargs["model_kwargs"] = {"torch_dtype": torch.float16}
+    try:
+        model = SentenceTransformer(EMBED_MODEL_ID, **kwargs)
+    except TypeError:
+        model = SentenceTransformer(EMBED_MODEL_ID, device=device)
+    if device == "cuda" and hasattr(model, "half"):
+        try:
+            model = model.half()
+        except (RuntimeError, TypeError, AttributeError):
+            pass
     _STATE["embedder"] = model
     return model
-
-
-def _release_cuda_cache() -> None:
-    gc.collect()
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except ImportError:
-        pass
 
 
 def _run_vlm(messages: list[dict[str, Any]], *, images=None, max_new_tokens: int = 512) -> str:
     import torch
 
+    _ensure_vram_budget(min_free_gb=3.5, keep={"vlm"})
     model, processor = _get_vlm()
     text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     proc_kwargs: dict[str, Any] = {"text": [text], "padding": True, "return_tensors": "pt"}
@@ -161,8 +272,16 @@ def _run_vlm(messages: list[dict[str, Any]], *, images=None, max_new_tokens: int
         proc_kwargs["images"] = images
     inputs = processor(**proc_kwargs).to(model.device)
     try:
-        with torch.inference_mode():
-            generated = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+        try:
+            with torch.inference_mode():
+                generated = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+        except RuntimeError as exc:
+            if "out of memory" not in str(exc).lower():
+                raise
+            _release_cuda_cache()
+            _ensure_vram_budget(min_free_gb=999.0, keep={"vlm"})
+            with torch.inference_mode():
+                generated = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
         trimmed = generated[0][inputs["input_ids"].shape[1] :]
         return processor.decode(trimmed, skip_special_tokens=True).strip()
     finally:
@@ -493,13 +612,21 @@ def _run_rapidocr_lines(image) -> list[dict[str, Any]]:
 @app.get("/health", dependencies=[Depends(verify_auth)])
 def health() -> dict[str, Any]:
     gpu = _gpu_info()
+    active_table_engine = (
+        os.environ.get("COLAB_TABLE_ENGINE", TABLE_ENGINE).strip().lower() or TABLE_ENGINE
+    )
+    active_paddle_vl = os.environ.get("COLAB_PADDLE_VL_MODEL", PADDLE_VL_MODEL_ID)
     return {
         "status": "ok",
         "gpu": gpu,
+        "table_engine": active_table_engine,
         "models": {
             "vlm": VLM_MODEL_ID,
+            "paddle_vl": active_paddle_vl,
             "embed": EMBED_MODEL_ID,
+            "table_engine": active_table_engine,
             "vlm_loaded": _STATE["vlm"] is not None,
+            "paddle_vl_loaded": _STATE["paddle_vl"] is not None,
             "embedder_loaded": _STATE["embedder"] is not None,
             "doclayout_loaded": _STATE["doclayout"] is not None,
             "slanet_loaded": _STATE["slanet"] is not None,
@@ -533,11 +660,15 @@ def _normalize_synthesis_citations(answer: str, evidence_text: str) -> str:
         return f"[{indices[0]}]" if len(indices) == 1 else match.group(0)
 
     normalized = re.sub(
-        r"[\[(]\s*Trang\s+(\d+)\s*[\])]",
+        r"[\[(]?\s*(?:Trang|Page)\s+(\d+)\s*[\])]?",
         _replace_page_ref,
         normalized,
         flags=re.IGNORECASE,
     )
+    if not re.search(r"\[\d+\]", normalized) and len(page_to_indices) == 1:
+        only_idx = next(iter(page_to_indices.values()))
+        if len(only_idx) == 1 and normalized.strip():
+            normalized = f"{normalized.rstrip()} [{only_idx[0]}]"
     return normalized
 
 
@@ -548,11 +679,14 @@ def synthesize(req: SynthesizeRequest) -> dict[str, Any]:
         {
             "role": "system",
             "content": (
-                "Trả lời ngắn gọn bằng tiếng Việt chỉ dựa trên phần Bằng chứng. "
-                "Mỗi ý một dòng và BẮT BUỘC gắn mã trích dẫn [1], [2]... đúng với số thứ tự trong ngoặc vuông của Bằng chứng. "
+                "Trả lời trực diện, ngắn gọn bằng tiếng Việt (1-3 dòng) chỉ dựa trên phần Bằng chứng. "
+                "Bằng chứng có thể viết bằng tiếng Anh hoặc tiếng Việt; hãy đối chiếu đúng chỉ tiêu và "
+                "BẮT BUỘC trích dẫn NGUYÊN VĂN chuỗi số và đơn vị từ bằng chứng gốc "
+                "(KHÔNG tự làm tròn, KHÔNG quy đổi đơn vị hay viết tắt như đổi '13.217.639.635.987' thành '13,2 nghìn tỷ'). "
+                "Mỗi ý một dòng và BẮT BUỘC gắn mã trích dẫn [1], [2]... đúng với số thứ tự trong ngoặc vuông của Bằng chứng ở cuối dòng. "
                 "KHÔNG dùng [Trang 7] hay bỏ sót mã [1]; ví dụ đúng: "
-                "'Tài sản ngắn hạn cuối kỳ là 360.335.573.840 VND [1].' "
-                "Không tự tính toán hoặc làm tròn số; giữ nguyên số và đơn vị gốc. "
+                "'Tổng tài sản (Total Resources) là 522.213.704.761 VND [1].' "
+                "Không tự tính toán số liệu mới. "
                 "Nếu nguồn không giải thích nguyên nhân thì phải nói rõ chưa đủ bằng chứng kèm mã [1]."
             ),
         },
@@ -631,6 +765,43 @@ def parse_chart(req: ImageRequest) -> dict[str, Any]:
         return {"title": req.title, "series": []}
 
 
+@app.post("/v1/table/verify_rows", dependencies=[Depends(verify_auth)])
+def verify_table_rows(req: TableVerifyRowsRequest) -> dict[str, Any]:
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(base64.b64decode(req.image_base64))).convert("RGB")
+    rows_desc = "\n".join(
+        f"- Mã {r.metric_code} ({r.metric}), kỳ {r.period_label or '?'}, giá trị OCR hiện tại: {r.current_raw_value or '?'}"
+        for r in req.rows
+    )
+    prompt = (
+        "Hãy đọc lại CHÍNH XÁC các con số trên ảnh bảng báo cáo tài chính cho các dòng dưới đây "
+        "(giữ nguyên dấu chấm/phẩy/ngoặc âm như trên ảnh, KHÔNG tự tính toán hay bịa số). "
+        "Chỉ trả về JSON duy nhất có dạng: "
+        '{"items": [{"metric_code": str, "period_label": str|null, "raw_value": str|null, "value": float|null, "confidence_note": str|null}]}.\n'
+        f"Báo cáo: {req.statement or 'không rõ'}\n"
+        f"Danh sách dòng cần đối chiếu:\n{rows_desc}"
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "image"}, {"type": "text", "text": prompt}],
+        }
+    ]
+    with _GPU_LOCK:
+        raw = _run_vlm(messages, images=[image], max_new_tokens=600)
+    match = re.search(r"\{.*\}", raw, re.DOTALL)
+    if not match:
+        return {"items": []}
+    try:
+        parsed = json.loads(match.group(0))
+        if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    return {"items": []}
+
+
 @app.post("/v1/embed", dependencies=[Depends(verify_auth)])
 def embed(req: EmbedRequest) -> dict[str, Any]:
     with _GPU_LOCK:
@@ -668,6 +839,266 @@ def _overlap_ratio(inner: list[float], outer: list[float]) -> float:
     if area <= 0:
         return 0.0
     return ((ix1 - ix0) * (iy1 - iy0)) / area
+
+
+_NON_TABLE_SPECIAL_TOKENS_RE = re.compile(
+    r"<\|(?:im_start|im_end|endoftext|end|assistant|user|system)\|>"
+    r"|<｜[^｜]+｜>"
+    r"|</?(?:s|pad|eos|bos)>",
+    re.IGNORECASE,
+)
+
+
+def _get_table_parser_funcs():
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    if src_dir.is_dir() and str(src_dir) not in sys.path:
+        sys.path.insert(0, str(src_dir))
+    from financial_rag.table_parsers import align_cells_to_lines, parse_table_markup
+
+    return parse_table_markup, align_cells_to_lines
+
+
+def _resize_for_paddle_vl(image):
+    max_pixels = int(os.environ.get("COLAB_PADDLE_VL_MAX_PIXELS", PADDLE_VL_MAX_PIXELS))
+    max_side = int(os.environ.get("COLAB_PADDLE_VL_MAX_SIDE", PADDLE_VL_MAX_SIDE))
+    w = int(getattr(image, "width", 0) or 0)
+    h = int(getattr(image, "height", 0) or 0)
+    if w <= 0 or h <= 0 or not hasattr(image, "resize"):
+        return image
+    scale = 1.0
+    if max(w, h) > max_side:
+        scale = min(scale, max_side / max(w, h))
+    if (w * scale) * (h * scale) > max_pixels:
+        scale = min(scale, (max_pixels / (w * h)) ** 0.5)
+    if scale >= 0.999:
+        return image
+    nw = max(16, round(w * scale))
+    nh = max(16, round(h * scale))
+    try:
+        from PIL import Image
+
+        return image.resize((nw, nh), Image.Resampling.LANCZOS)
+    except (ImportError, AttributeError, TypeError):
+        return image.resize((nw, nh))
+
+
+def _clean_paddle_vl_output(raw: str) -> str:
+    return _NON_TABLE_SPECIAL_TOKENS_RE.sub("", raw or "").strip()
+
+
+def _run_paddle_vl_table(image) -> str:
+    import torch
+
+    _ensure_vram_budget(min_free_gb=3.5, keep={"paddle_vl", "doclayout", "vietocr"})
+    resized = _resize_for_paddle_vl(image)
+    model, processor = _get_paddle_vl()
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image"},
+                {"type": "text", "text": "Table Recognition:"},
+            ],
+        }
+    ]
+    prompt_text = processor.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    raw_inputs = processor(text=[prompt_text], images=[resized], padding=True, return_tensors="pt")
+    model_device = getattr(model, "device", "cpu")
+    model_dtype = getattr(model, "dtype", None)
+    if hasattr(raw_inputs, "items"):
+        moved_inputs: Any = {}
+        for key, val in raw_inputs.items():
+            if hasattr(val, "to"):
+                if (
+                    model_dtype is not None
+                    and hasattr(val, "is_floating_point")
+                    and val.is_floating_point()
+                ):
+                    moved_inputs[key] = val.to(device=model_device, dtype=model_dtype)
+                else:
+                    moved_inputs[key] = val.to(model_device)
+            else:
+                moved_inputs[key] = val
+    elif hasattr(raw_inputs, "to"):
+        moved_inputs = raw_inputs.to(model_device)
+    else:
+        moved_inputs = raw_inputs
+    try:
+        try:
+            with torch.inference_mode():
+                generated = model.generate(**moved_inputs, max_new_tokens=2048, do_sample=False)
+        except RuntimeError as exc:
+            if "out of memory" not in str(exc).lower():
+                raise
+            _release_cuda_cache()
+            _ensure_vram_budget(min_free_gb=999.0, keep={"paddle_vl"})
+            with torch.inference_mode():
+                generated = model.generate(**moved_inputs, max_new_tokens=2048, do_sample=False)
+        prompt_len = moved_inputs["input_ids"].shape[1]
+        trimmed = generated[0][prompt_len:]
+        try:
+            decoded = processor.decode(trimmed, skip_special_tokens=False)
+        except TypeError:
+            decoded = processor.decode(trimmed)
+        return _clean_paddle_vl_output(decoded)
+    finally:
+        del raw_inputs, moved_inputs
+        _release_cuda_cache()
+
+
+def _extract_paddle_vl_table_colab(
+    image,
+    tbox: list[float],
+    lines: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    tx0 = max(0, int(tbox[0]) - 4)
+    ty0 = max(0, int(tbox[1]) - 4)
+    tx1 = min(image.width, int(tbox[2]) + 4)
+    ty1 = min(image.height, int(tbox[3]) + 4)
+    if tx1 - tx0 < 20 or ty1 - ty0 < 20:
+        return None
+    crop = image.crop((tx0, ty0, tx1, ty1))
+    markup = _run_paddle_vl_table(crop)
+    parse_table_markup, align_cells_to_lines = _get_table_parser_funcs()
+    cells = parse_table_markup(markup)
+    if not cells:
+        return None
+    inside = [ln for ln in lines if _overlap_ratio(ln["bbox"], tbox) >= 0.5]
+    aligned = align_cells_to_lines(cells, inside, table_bbox=tbox)
+    return {
+        "bbox": tbox,
+        "cells": aligned,
+        "engine": "paddleocr_vl_1.8",
+        "region_source": "doclayout_yolo",
+        "warnings": [],
+    }
+
+
+def _extract_slanet_table_colab(
+    image,
+    tbox: list[float],
+    lines: list[dict[str, Any]],
+    *,
+    predictor=None,
+) -> dict[str, Any] | None:
+    import numpy as np
+
+    tx0 = max(0, int(tbox[0]))
+    ty0 = max(0, int(tbox[1]))
+    tx1 = min(image.width, int(tbox[2]))
+    ty1 = min(image.height, int(tbox[3]))
+    if tx1 - tx0 < 20 or ty1 - ty0 < 20:
+        return None
+    slanet = _get_slanet()
+    crop = image.crop((tx0, ty0, tx1, ty1))
+    pred = slanet(np.asarray(crop)[:, :, ::-1].copy())
+    raw_cells = getattr(pred, "cell_bboxes", None)
+    raw_logic = getattr(pred, "logic_points", None)
+    if not raw_cells or not raw_logic:
+        return None
+    cell_boxes = raw_cells[0]
+    logic_pts = raw_logic[0]
+    if len(cell_boxes) != len(logic_pts) or not len(cell_boxes):
+        return None
+    cells: list[dict[str, Any]] = []
+    for cb, lp in zip(cell_boxes, logic_pts, strict=False):
+        r0, r1, c0, c1 = map(int, lp)
+        if r1 < r0 or c1 < c0:
+            continue
+        cbox = _box_xyxy(cb)
+        cells.append(
+            {
+                "row": r0,
+                "col": c0,
+                "row_span": r1 - r0 + 1,
+                "col_span": c1 - c0 + 1,
+                "bbox": [
+                    float(cbox[0] + tx0),
+                    float(cbox[1] + ty0),
+                    float(cbox[2] + tx0),
+                    float(cbox[3] + ty0),
+                ],
+                "text": "",
+                "confidence": None,
+            }
+        )
+    inside = [ln for ln in lines if _overlap_ratio(ln["bbox"], tbox) >= 0.6]
+    assigned: list[list[dict[str, Any]]] = [[] for _ in cells]
+    ambiguous_lines: list[dict[str, Any]] = []
+    for ln in inside:
+        matches = sorted(
+            ((_overlap_ratio(ln["bbox"], c["bbox"]), i) for i, c in enumerate(cells)),
+            reverse=True,
+        )
+        covered = sum(score for score, _ in matches if score >= 0.10)
+        if not matches or covered < 0.60:
+            continue
+        if len(matches) > 1 and matches[1][0] >= 0.20:
+            ambiguous_lines.append(ln)
+            continue
+        if matches[0][0] < 0.60:
+            continue
+        assigned[matches[0][1]].append(ln)
+    for c_obj, parts in zip(cells, assigned, strict=True):
+        parts.sort(key=lambda item: (round(item["bbox"][1] / 3), item["bbox"][0]))
+        c_obj["text"] = " ".join(p["text"] for p in parts)
+        confs = [p["confidence"] for p in parts if p["confidence"] is not None]
+        c_obj["confidence"] = min(confs) if len(confs) == len(parts) and confs else None
+
+    table_warnings: list[str] = []
+    if ambiguous_lines and predictor is not None:
+        ambiguous_indices: list[int] = []
+        for idx, c_obj in enumerate(cells):
+            if c_obj["text"].strip():
+                continue
+            cb = c_obj["bbox"]
+            c_area = max((cb[2] - cb[0]) * (cb[3] - cb[1]), 1e-6)
+            for ln in ambiguous_lines:
+                lb = ln["bbox"]
+                ix0, iy0 = max(cb[0], lb[0]), max(cb[1], lb[1])
+                ix1, iy1 = min(cb[2], lb[2]), min(cb[3], lb[3])
+                if ix1 - ix0 < 2 or iy1 - iy0 < 2:
+                    continue
+                inter_area = (ix1 - ix0) * (iy1 - iy0)
+                if _overlap_ratio(lb, cb) >= 0.05 or inter_area / c_area >= 0.05:
+                    ambiguous_indices.append(idx)
+                    break
+        if ambiguous_indices:
+            cell_crops: list[Any] = []
+            crop_indices: list[int] = []
+            for idx in ambiguous_indices:
+                cb = cells[idx]["bbox"]
+                cx0 = max(0, int(cb[0]) - 2)
+                cy0 = max(0, int(cb[1]) - 2)
+                cx1 = min(image.width, int(cb[2]) + 2)
+                cy1 = min(image.height, int(cb[3]) + 2)
+                if cx1 - cx0 >= 2 and cy1 - cy0 >= 2:
+                    cell_crops.append(image.crop((cx0, cy0, cx1, cy1)))
+                    crop_indices.append(idx)
+            if cell_crops:
+                try:
+                    preds = _predict_vietocr_batch(predictor, cell_crops)
+                    recovered = 0
+                    for idx, txt in zip(crop_indices, preds, strict=True):
+                        if txt.strip():
+                            cells[idx]["text"] = txt.strip()
+                            recovered += 1
+                    if recovered > 0:
+                        table_warnings.append(
+                            f"Đã khôi phục {recovered} ô trống giao nhiều cột bằng cell-level VietOCR trên Colab."
+                        )
+                except (RuntimeError, ValueError, TypeError, OSError) as exc:
+                    table_warnings.append(f"Cell-level VietOCR thất bại trên Colab: {exc}")
+
+    return {
+        "bbox": tbox,
+        "cells": cells,
+        "engine": "slanet_plus",
+        "region_source": "doclayout_yolo",
+        "warnings": table_warnings,
+    }
 
 
 @app.post("/v1/page/parse", dependencies=[Depends(verify_auth)])
@@ -778,75 +1209,48 @@ def parse_page(req: ImageRequest) -> dict[str, Any]:
 
             structured_tables: list[dict[str, Any]] = []
             if table_boxes:
-                try:
-                    slanet = _get_slanet()
-                    for tbox in table_boxes[:20]:
-                        tx0 = max(0, int(tbox[0]))
-                        ty0 = max(0, int(tbox[1]))
-                        tx1 = min(image.width, int(tbox[2]))
-                        ty1 = min(image.height, int(tbox[3]))
-                        if tx1 - tx0 < 20 or ty1 - ty0 < 20:
-                            continue
-                        crop = image.crop((tx0, ty0, tx1, ty1))
-                        pred = slanet(np.asarray(crop)[:, :, ::-1].copy())
-                        raw_cells = getattr(pred, "cell_bboxes", None)
-                        raw_logic = getattr(pred, "logic_points", None)
-                        if not raw_cells or not raw_logic:
-                            continue
-                        cell_boxes = raw_cells[0]
-                        logic_pts = raw_logic[0]
-                        if len(cell_boxes) != len(logic_pts) or not len(cell_boxes):
-                            continue
-                        cells: list[dict[str, Any]] = []
-                        for cb, lp in zip(cell_boxes, logic_pts, strict=False):
-                            r0, r1, c0, c1 = map(int, lp)
-                            if r1 < r0 or c1 < c0:
-                                continue
-                            cbox = _box_xyxy(cb)
-                            cells.append(
-                                {
-                                    "row": r0,
-                                    "col": c0,
-                                    "row_span": r1 - r0 + 1,
-                                    "col_span": c1 - c0 + 1,
-                                    "bbox": [
-                                        float(cbox[0] + tx0),
-                                        float(cbox[1] + ty0),
-                                        float(cbox[2] + tx0),
-                                        float(cbox[3] + ty0),
-                                    ],
-                                    "text": "",
-                                    "confidence": None,
-                                }
+                active_table_engine = (
+                    os.environ.get("COLAB_TABLE_ENGINE", TABLE_ENGINE).strip().lower() or TABLE_ENGINE
+                )
+                for tbox in table_boxes[:20]:
+                    extracted_table: dict[str, Any] | None = None
+                    if active_table_engine == "paddleocr_vl":
+                        try:
+                            extracted_table = _extract_paddle_vl_table_colab(image, tbox, lines)
+                            if extracted_table is None:
+                                warnings.append(
+                                    "PaddleOCR-VL-1.8 không tách được ô từ vùng bảng; fallback sang SLANet_plus."
+                                )
+                        except (
+                            ImportError,
+                            RuntimeError,
+                            ValueError,
+                            OSError,
+                            AttributeError,
+                            IndexError,
+                            TypeError,
+                        ) as exc:
+                            warnings.append(
+                                f"PaddleOCR-VL-1.8 thất bại trên Colab ({exc}); fallback sang SLANet_plus."
                             )
-                        inside = [ln for ln in lines if _overlap_ratio(ln["bbox"], tbox) >= 0.6]
-                        assigned: list[list[dict[str, Any]]] = [[] for _ in cells]
-                        for ln in inside:
-                            matches = sorted(
-                                ((_overlap_ratio(ln["bbox"], c["bbox"]), i) for i, c in enumerate(cells)),
-                                reverse=True,
+                    if extracted_table is None:
+                        try:
+                            extracted_table = _extract_slanet_table_colab(
+                                image, tbox, lines, predictor=predictor
                             )
-                            if not matches or matches[0][0] < 0.60:
-                                continue
-                            if len(matches) > 1 and matches[1][0] >= 0.20:
-                                continue
-                            assigned[matches[0][1]].append(ln)
-                        for c_obj, parts in zip(cells, assigned, strict=True):
-                            parts.sort(key=lambda item: (round(item["bbox"][1] / 3), item["bbox"][0]))
-                            c_obj["text"] = " ".join(p["text"] for p in parts)
-                            confs = [p["confidence"] for p in parts if p["confidence"] is not None]
-                            c_obj["confidence"] = min(confs) if len(confs) == len(parts) and confs else None
-                        structured_tables.append(
-                            {
-                                "bbox": tbox,
-                                "cells": cells,
-                                "engine": "slanet_plus",
-                                "region_source": "doclayout_yolo",
-                                "warnings": [],
-                            }
-                        )
-                except (ImportError, RuntimeError, ValueError, OSError, AttributeError, IndexError, TypeError) as exc:
-                    warnings.append(f"SLANet_plus thất bại trên Colab: {exc}")
+                        except (
+                            ImportError,
+                            RuntimeError,
+                            ValueError,
+                            OSError,
+                            AttributeError,
+                            IndexError,
+                            TypeError,
+                        ) as exc:
+                            warnings.append(f"SLANet_plus thất bại trên Colab: {exc}")
+                    if extracted_table is not None:
+                        warnings.extend(extracted_table.get("warnings") or [])
+                        structured_tables.append(extracted_table)
         except Exception as exc:
             logging.getLogger(__name__).exception("Colab parse_page failed")
             raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc

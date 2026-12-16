@@ -53,6 +53,7 @@ def sync_sqlite_to_neo4j(*, db_path: Path, dry_run: bool = False) -> dict[str, i
                 year=doc_row.get("year"),
                 scope=doc_row.get("scope") or "unknown",
                 reporting_period=doc_row.get("reporting_period"),
+                accounting_standard=doc_row.get("accounting_standard") or "unknown",
                 pages=[],
             )
             graph.add_document(document, chunks, facts)

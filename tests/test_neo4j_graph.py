@@ -110,6 +110,7 @@ class _FakeTx:
                     "id": row["metric_id"],
                     "kind": "Metric",
                     "name": row["metric_name"],
+                    "name_folded": row.get("metric_name_folded"),
                 }
                 self.driver.nodes[row["id"]] = dict(row["props"])
                 self.driver.add_edge(doc_id, row["id"], "HAS_FACT")
@@ -195,8 +196,9 @@ class _FakeTx:
                     props["quality"] = row["quality"]
             return _FakeResult()
 
-        if "MATCH (m:Metric)<-[:MEASURES]-(f:Fact)-[:SUPPORTED_BY]->(c:Chunk)" in q:
+        if "MATCH (m:Metric)<-[:MEASURES]-(f:Fact)-[rel:SUPPORTED_BY|EXPLAINED_BY]->(c:Chunk)" in q:
             doc_id = params["doc_id"]
+            tokens = params.get("tokens") or []
             rows = []
             for f_id, m_id, rel in self.driver.edges:
                 if rel != "MEASURES":
@@ -205,10 +207,98 @@ class _FakeTx:
                 if doc_id is not None and f_props.get("document_id") != doc_id:
                     continue
                 m_props = self.driver.nodes.get(m_id, {})
+                m_folded = m_props.get("name_folded")
+                if m_folded is not None and not any(tok in m_folded for tok in tokens):
+                    continue
                 for src, c_id, rel2 in self.driver.edges:
-                    if src == f_id and rel2 == "SUPPORTED_BY":
+                    if src == f_id and rel2 in {"SUPPORTED_BY", "EXPLAINED_BY"}:
+                        rows.append(
+                            {
+                                "metric_name": m_props.get("name"),
+                                "chunk_id": c_id,
+                                "rel_type": rel2,
+                                "scale": 1.0,
+                            }
+                        )
+            return _FakeResult(rows)
+
+        if "MATCH (parent:Metric)<-[:SUB_ITEM_OF]-(child:Metric)" in q:
+            doc_id = params["doc_id"]
+            tokens = params.get("tokens") or []
+            rows = []
+            for child_id, parent_id, rel in self.driver.edges:
+                if rel != "SUB_ITEM_OF":
+                    continue
+                p_props = self.driver.nodes.get(parent_id, {})
+                p_folded = p_props.get("name_folded")
+                if p_folded is not None and not any(tok in p_folded for tok in tokens):
+                    continue
+                for f_id, m_id, mrel in self.driver.edges:
+                    if m_id != child_id or mrel != "MEASURES":
+                        continue
+                    f_props = self.driver.nodes.get(f_id, {})
+                    if doc_id is not None and f_props.get("document_id") != doc_id:
+                        continue
+                    for src, c_id, rel2 in self.driver.edges:
+                        if src == f_id and rel2 in {"SUPPORTED_BY", "EXPLAINED_BY"}:
+                            rows.append(
+                                {
+                                    "metric_name": p_props.get("name"),
+                                    "chunk_id": c_id,
+                                    "rel_type": rel2,
+                                    "scale": 0.7,
+                                }
+                            )
+            return _FakeResult(rows)
+
+        if "MATCH (m:Metric)<-[:MEASURES]-(f:Fact)-[:EXPLAINED_BY]->(c:Chunk)" in q:
+            doc_id = params["doc_id"]
+            tokens = params.get("tokens") or []
+            rows = []
+            for f_id, m_id, rel in self.driver.edges:
+                if rel != "MEASURES":
+                    continue
+                f_props = self.driver.nodes.get(f_id, {})
+                if doc_id is not None and f_props.get("document_id") != doc_id:
+                    continue
+                m_props = self.driver.nodes.get(m_id, {})
+                m_folded = m_props.get("name_folded")
+                if m_folded is not None and not any(tok in m_folded for tok in tokens):
+                    continue
+                for src, c_id, rel2 in self.driver.edges:
+                    if src == f_id and rel2 == "EXPLAINED_BY":
                         rows.append({"metric_name": m_props.get("name"), "chunk_id": c_id})
             return _FakeResult(rows)
+
+        if "MERGE (f)-[rel:EXPLAINED_BY]->(c)" in q:
+            for link in params["links"]:
+                if (link["fact_id"], link["chunk_id"], "EXPLAINED_BY") not in self.driver.edges:
+                    self.driver.edges.append((link["fact_id"], link["chunk_id"], "EXPLAINED_BY"))
+            return _FakeResult()
+
+        if "MERGE (child)-[:SUB_ITEM_OF]->(parent)" in q:
+            for row in params["rows"]:
+                self.driver.nodes.setdefault(
+                    row["child_id"],
+                    {
+                        "id": row["child_id"],
+                        "kind": "Metric",
+                        "name": row["child_name"],
+                        "name_folded": row.get("child_name_folded"),
+                    },
+                )
+                self.driver.nodes.setdefault(
+                    row["parent_id"],
+                    {
+                        "id": row["parent_id"],
+                        "kind": "Metric",
+                        "name": row["parent_name"],
+                        "name_folded": row.get("parent_name_folded"),
+                    },
+                )
+                if (row["child_id"], row["parent_id"], "SUB_ITEM_OF") not in self.driver.edges:
+                    self.driver.edges.append((row["child_id"], row["parent_id"], "SUB_ITEM_OF"))
+            return _FakeResult()
 
         if "OPTIONAL MATCH (r)-[:MENTIONS|HAS_FACT]->(direct)" in q:
             doc_id = params["doc_id"]
@@ -462,6 +552,92 @@ def test_health_exposes_graph_backend(tmp_path, monkeypatch):
         resp = client.get("/health")
     assert resp.status_code == 200
     assert resp.json()["graph_backend"] == "networkx"
+
+
+def test_neo4j_name_folded_index_and_token_prefilter_parity_with_networkx(tmp_path):
+    fake = _FakeDriver()
+    neo = Neo4jKnowledgeGraph("bolt://127.0.0.1:7687", "neo4j", "secret", driver=fake)
+    nx_graph = KnowledgeGraph(tmp_path / "graph.json")
+
+    assert any(
+        "metric_name_folded_idx" in query for query, _ in fake.queries
+    )
+
+    doc = Document(
+        id="doc-hierarchy",
+        source="h.pdf",
+        name="H",
+        ticker="VNM",
+        year=2026,
+        scope="consolidated",
+        pages=[],
+    )
+    chunks = [
+        Chunk(id="chk-parent", document_id=doc.id, source="h.pdf", page=3, text="Tài sản ngắn hạn 500"),
+        Chunk(id="chk-inv", document_id=doc.id, source="h.pdf", page=3, text="Hàng tồn kho 120"),
+        Chunk(
+            id="chk-note",
+            document_id=doc.id,
+            source="h.pdf",
+            page=15,
+            text="V.10 Hàng tồn kho chi tiết nguyên vật liệu",
+            note_ref="V.10",
+        ),
+    ]
+    facts = [
+        FinancialFact(
+            id="f-parent",
+            document_id=doc.id,
+            chunk_id="chk-parent",
+            source="h.pdf",
+            page=3,
+            metric="Tài sản ngắn hạn",
+            metric_code="100",
+            statement="balance",
+            value=500.0,
+            raw_value="500",
+            confidence=0.9,
+        ),
+        FinancialFact(
+            id="f-inv",
+            document_id=doc.id,
+            chunk_id="chk-inv",
+            source="h.pdf",
+            page=3,
+            metric="Hàng tồn kho",
+            metric_code="140",
+            statement="balance",
+            value=120.0,
+            raw_value="120",
+            confidence=0.9,
+            note_ref="V.10",
+        ),
+    ]
+
+    neo.add_document(doc, chunks, facts)
+    nx_graph.add_document(doc, chunks, facts)
+
+    assert fake.nodes["metric:hàng tồn kho"]["name_folded"] == "hang ton kho"
+    assert fake.nodes["metric:tài sản ngắn hạn"]["name_folded"] == "tai san ngan han"
+
+    for words in ({"hang", "ton", "kho"}, {"tai", "san", "ngan", "han"}):
+        assert neo.metric_boost_chunks(
+            words, document_id=doc.id, include_notes=True, include_subitems=True
+        ) == pytest.approx(
+            nx_graph.metric_boost_chunks(
+                words, document_id=doc.id, include_notes=True, include_subitems=True
+            )
+        )
+        assert neo.note_boost_chunks(words, document_id=doc.id) == pytest.approx(
+            nx_graph.note_boost_chunks(words, document_id=doc.id)
+        )
+
+    # Verify $tokens prefilter is passed and legacy Metric nodes without name_folded still match.
+    fake.nodes["metric:hàng tồn kho"].pop("name_folded", None)
+    assert neo.note_boost_chunks({"hang", "ton", "kho"}, document_id=doc.id) == pytest.approx(
+        nx_graph.note_boost_chunks({"hang", "ton", "kho"}, document_id=doc.id)
+    )
+    assert any("tokens" in params for query, params in fake.queries if "name_folded" in query)
 
 
 @pytest.mark.skipif(

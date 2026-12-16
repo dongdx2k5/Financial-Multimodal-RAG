@@ -167,7 +167,7 @@ def validate_output(output: str, evidence: list, question: str = "") -> str | No
     for paragraph in output.splitlines():
         if not paragraph.strip():
             continue
-        refs = _extract_citations(paragraph)
+        refs = _extract_citations(paragraph) or citations
         prose = re.sub(r"\[\d+(?:\s*,\s*\d+)*\]", "", paragraph)
         prose = re.sub(r"^\s*\d+[.)]\s+", "", prose)
         values = re.findall(r"(?<!\w)\d+(?:[.,]\d+)*(?!\w)", prose)
@@ -183,7 +183,8 @@ def synthesize(settings, question: str, evidence_text: str) -> tuple[str, str | 
     remote_base(settings)
     if len(evidence_text) > 12000:
         raise ColabGPUError("Bằng chứng quá dài; giảm top_k hoặc hỏi cụ thể hơn.")
-    if not _generation_lock.acquire(blocking=False):
+    lock_timeout = max(0.0, float(getattr(settings, "colab_lock_timeout", 3.0)))
+    if not _generation_lock.acquire(timeout=lock_timeout):
         raise ColabGPUError("Colab GPU đang xử lý yêu cầu khác; đang trả bằng chứng gốc.")
     try:
         payload = _post_json(
@@ -205,7 +206,8 @@ def synthesize(settings, question: str, evidence_text: str) -> tuple[str, str | 
 
 def parse_intent(settings, question: str, metrics: list[dict[str, str]]) -> dict[str, Any]:
     remote_base(settings)
-    if not _generation_lock.acquire(blocking=False):
+    lock_timeout = max(0.0, float(getattr(settings, "colab_lock_timeout", 3.0)))
+    if not _generation_lock.acquire(timeout=lock_timeout):
         raise ColabGPUError("Colab GPU đang bận.")
     try:
         return _post_json(
@@ -238,6 +240,24 @@ def parse_chart_remote(settings, png_bytes: bytes, *, title: str = "") -> dict[s
         settings,
         "/v1/chart/parse",
         {"image_base64": base64.b64encode(png_bytes).decode("ascii"), "title": title},
+    )
+
+
+def verify_table_rows_remote(
+    settings,
+    img_bytes: bytes,
+    *,
+    rows: list[dict[str, Any]],
+    statement: str | None = None,
+) -> dict[str, Any]:
+    return _post_json(
+        settings,
+        "/v1/table/verify_rows",
+        {
+            "image_base64": base64.b64encode(img_bytes).decode("ascii"),
+            "rows": rows,
+            "statement": statement,
+        },
     )
 
 

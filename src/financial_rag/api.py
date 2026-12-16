@@ -29,6 +29,7 @@ class FactUpdateRequest(BaseModel):
     raw_value: str | None = None
     quality: Literal["consistent", "needs_review", "ocr_unverified", "unverified", "verified"] | None = None
     recognition_note: str | None = None
+    clear_suggestion: bool = False
 
 
 class CompareRequest(BaseModel):
@@ -38,6 +39,7 @@ class CompareRequest(BaseModel):
     metric_code: str
     operation: Literal["growth", "difference", "ratio"] = "difference"
     period_label: str | None = None
+    canonical_metric: str | None = None
 
 
 def locked(function):
@@ -195,7 +197,11 @@ def report_analysis(document_id: str):
     return {
         "metadata": metadata,
         "facts": facts,
-        "summary": summarize(facts, metadata.get("checks", [])),
+        "summary": summarize(
+            facts,
+            metadata.get("checks", []),
+            accounting_standard=metadata.get("accounting_standard"),
+        ),
     }
 
 
@@ -220,10 +226,22 @@ def update_fact(fact_id: str, request: FactUpdateRequest):
         raw_value=request.raw_value,
         quality=request.quality,
         recognition_note=request.recognition_note,
+        clear_suggestion=request.clear_suggestion,
     )
     if updated is None:
         raise HTTPException(404, "Không tìm thấy fact")
     return updated
+
+
+@app.post("/documents/{document_id}/recover-vlm")
+def recover_vlm(document_id: str):
+    try:
+        result = service.recover_failed_facts_with_vlm(document_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if result is None:
+        raise HTTPException(404, "Không tìm thấy báo cáo")
+    return result
 
 
 @app.post("/compare")
@@ -236,6 +254,7 @@ def compare_documents(request: CompareRequest):
             request.metric_code,
             request.operation,
             request.period_label,
+            canonical_metric=request.canonical_metric,
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -275,7 +294,12 @@ def report_graph(document_id: str, limit: int = 250):
 
 @app.get("/documents/{document_id}/pages/{page_number}")
 @locked
-def source_page(document_id: str, page_number: int, chunk_id: str | None = None):
+def source_page(
+    document_id: str,
+    page_number: int,
+    chunk_id: str | None = None,
+    fact_id: str | None = None,
+):
     attrs = service.graph.get_report(document_id)
     if not attrs or Path(attrs["source"]).suffix.lower() != ".pdf":
         raise HTTPException(404, "Không có trang PDF")
@@ -283,12 +307,22 @@ def source_page(document_id: str, page_number: int, chunk_id: str | None = None)
         if not 1 <= page_number <= len(pdf):
             raise HTTPException(404, "Số trang không hợp lệ")
         page = pdf[page_number - 1]
-        if chunk_id:
+        highlight_box: list[float] | None = None
+        if fact_id:
+            fact = service.graph.get_fact(fact_id)
+            if fact is not None:
+                if fact.document_id != document_id or fact.page != page_number:
+                    raise HTTPException(400, "Bằng chứng không thuộc trang này")
+                if fact.bbox and len(fact.bbox) == 4:
+                    highlight_box = fact.bbox
+        if highlight_box is None and chunk_id:
             chunk = service.graph.get_chunk(chunk_id) or {}
             if chunk.get("document_id") != document_id or chunk.get("page") != page_number:
                 raise HTTPException(400, "Bằng chứng không thuộc trang này")
-            if chunk.get("bbox"):
-                page.draw_rect(pymupdf.Rect(chunk["bbox"]), color=(1, 0.45, 0), width=1.8)
+            if chunk.get("bbox") and len(chunk["bbox"]) == 4:
+                highlight_box = chunk["bbox"]
+        if highlight_box:
+            page.draw_rect(pymupdf.Rect(highlight_box), color=(1, 0.45, 0), width=1.8)
         return Response(
             page.get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5)).tobytes("png"), media_type="image/png"
         )

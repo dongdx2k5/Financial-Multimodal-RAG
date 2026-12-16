@@ -153,3 +153,81 @@ def test_cross_unit_currency_calculation():
     right = left.model_copy(update={"id": "r", "value": 1000.0, "raw_value": "1000", "unit": "triệu", "period": 2024})
     assert calculate("growth", left, right)["value"] == "100"
     assert calculate("difference", left, right)["value"] == "1.0"
+
+    bad_right = right.model_copy(update={"period_label": "Cột 1", "period": 2024})
+    bad_left = left.model_copy(update={"period_label": "Cột 2", "period": 2025})
+    with pytest.raises(ValueError, match="định dạng chuẩn"):
+        calculate("growth", bad_left, bad_right)
+
+
+def test_networkx_dedupes_sub_item_edges_slims_chunks_and_ask_releases_lock(tmp_path, monkeypatch):
+    from financial_rag.models import Document, FinancialFact, TableCell
+
+    cfg = Settings(_env_file=None, data_dir=tmp_path / "data", colab_gpu_url="https://demo.trycloudflare.com")
+    service = FinancialRAGService(cfg)
+
+    for idx, doc_id in enumerate(("d1", "d2"), 1):
+        doc = Document(id=doc_id, source=f"r{idx}.pdf", ticker="ABC", year=2025 + idx, pages=[])
+        chk = Chunk(
+            id=f"c-{doc_id}",
+            document_id=doc_id,
+            source=f"r{idx}.pdf",
+            page=1,
+            text="Tiền và các khoản tương đương tiền là 500 tỷ đồng",
+            table_cells=[TableCell(row=0, col=0, text="Tiền", bbox=[1, 2, 3, 4])],
+            chart_points=[{"series": "Tiền", "value": 500.0}],
+        )
+        f_child = FinancialFact(
+            id=f"fc-{doc_id}",
+            document_id=doc_id,
+            chunk_id=chk.id,
+            source=chk.source,
+            page=1,
+            metric="Tiền và các khoản tương đương tiền",
+            value=500.0,
+            raw_value="500",
+            unit="tỷ",
+            period=2025 + idx,
+            confidence=0.9,
+        )
+        f_parent = FinancialFact(
+            id=f"fp-{doc_id}",
+            document_id=doc_id,
+            chunk_id=chk.id,
+            source=chk.source,
+            page=1,
+            metric="Tài sản ngắn hạn",
+            value=1000.0,
+            raw_value="1000",
+            unit="tỷ",
+            period=2025 + idx,
+            confidence=0.9,
+        )
+        service.store.save_document(doc)
+        service.retriever.upsert([chk])
+        service.store.save_facts([f_child, f_parent])
+        service.graph.add_document(doc, [chk], [f_child, f_parent])
+
+    sub_edges = [
+        (u, v, d)
+        for u, v, d in service.graph.graph.edges(data=True)
+        if d.get("relation") == "SUB_ITEM_OF"
+    ]
+    assert len(sub_edges) == 1
+    chunk_attrs = service.graph.get_chunk("c-d1")
+    assert chunk_attrs is not None
+    assert "table_cells" not in chunk_attrs and "chart_points" not in chunk_attrs
+
+    lock_held_during_colab = []
+
+    def fake_synth(_settings, _q, _ev):
+        lock_held_during_colab.append(service.lock._is_owned())
+        return ("Báo cáo nêu tiền là 500 tỷ đồng [1].", "qwen", 0.1)
+
+    monkeypatch.setattr("financial_rag.colab_client.parse_intent", lambda *_a, **_k: {})
+    monkeypatch.setattr("financial_rag.colab_client.synthesize", fake_synth)
+
+    res = service.ask("Tiền và các khoản tương đương tiền thế nào?", document_id="d1", use_llm=True)
+    assert res.mode == "llm"
+    assert lock_held_during_colab == [False]
+

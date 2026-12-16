@@ -5,7 +5,7 @@ Supports:
 - Local PyMuPDF vector-text heuristic fallback for vector PDF charts.
 
 All extracted chart facts are explicitly marked ``quality="unverified"`` because chart labels are
-not verified against Circular 200 accounting identities.
+not verified against Circular 200 / Circular 99 accounting identities.
 """
 
 from __future__ import annotations
@@ -166,6 +166,7 @@ class ChartReader:
                         confidence=0.70,
                         extraction_method="chart",
                         quality="unverified",
+                        accounting_standard=document.accounting_standard,
                     )
                 )
 
@@ -188,6 +189,7 @@ class ChartReader:
                 scope=document.scope,
                 bbox=bbox,
                 extraction_method="chart",
+                accounting_standard=document.accounting_standard,
             )
 
             results.append(

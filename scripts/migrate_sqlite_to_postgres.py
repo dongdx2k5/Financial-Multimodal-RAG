@@ -65,6 +65,9 @@ def migrate_sqlite_to_postgres(*, db_path: Path, dry_run: bool = False) -> dict[
                 year=row.get("year"),
                 scope=row.get("scope") or "unknown",
                 reporting_period=row.get("reporting_period"),
+                accounting_standard=row.get("accounting_standard")
+                or metadata.get("accounting_standard")
+                or "unknown",
                 pages=[],
             )
             dst.save_document(document, metadata=metadata)

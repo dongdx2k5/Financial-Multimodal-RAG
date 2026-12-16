@@ -21,10 +21,12 @@ def _flatten_chunk_props(chunk: Chunk) -> dict[str, Any]:
         "year": int(chunk.year) if chunk.year is not None else None,
         "table_unit": chunk.table_unit,
         "scope": chunk.scope,
+        "note_ref": chunk.note_ref,
         "bbox": [float(v) for v in chunk.bbox] if chunk.bbox is not None else None,
         "extraction_method": chunk.extraction_method,
         "table_structure_engine": chunk.table_structure_engine,
         "ocr_engine": chunk.ocr_engine,
+        "accounting_standard": chunk.accounting_standard,
     }
 
 
@@ -39,6 +41,8 @@ def _flatten_fact_props(fact: FinancialFact) -> dict[str, Any]:
         data["period"] = int(fact.period)
     if fact.bbox is not None:
         data["bbox"] = [float(v) for v in fact.bbox]
+    if fact.suggested_value is not None:
+        data["suggested_value"] = float(fact.suggested_value)
     return data
 
 
@@ -64,6 +68,7 @@ class Neo4jKnowledgeGraph:
         "CREATE INDEX fact_doc_id IF NOT EXISTS FOR (n:Fact) ON (n.document_id)",
         "CREATE INDEX chunk_doc_id IF NOT EXISTS FOR (n:Chunk) ON (n.document_id)",
         "CREATE INDEX metric_name_idx IF NOT EXISTS FOR (n:Metric) ON (n.name)",
+        "CREATE INDEX metric_name_folded_idx IF NOT EXISTS FOR (n:Metric) ON (n.name_folded)",
     )
 
     def __init__(
@@ -121,21 +126,43 @@ class Neo4jKnowledgeGraph:
             "year": int(document.year) if document.year is not None else None,
             "name": document.name,
             "scope": document.scope,
+            "accounting_standard": document.accounting_standard,
         }
         chunk_rows = [{"id": c.id, "props": _flatten_chunk_props(c)} for c in chunks]
         next_pairs = [
             {"prev_id": chunks[i - 1].id, "next_id": chunks[i].id}
             for i in range(1, len(chunks))
         ]
+        from .financial_tables import fold
+
         fact_rows = [
             {
                 "id": f.id,
                 "metric_id": f"metric:{f.metric.casefold()}",
                 "metric_name": f.metric,
+                "metric_name_folded": fold(f.metric),
                 "chunk_id": f.chunk_id,
                 "props": _flatten_fact_props(f),
             }
             for f in facts
+        ]
+
+        from .graph import extract_metric_hierarchy_edges, extract_note_links
+
+        note_links = [
+            {"fact_id": fid, "chunk_id": cid, "note_ref": ref}
+            for fid, cid, ref in extract_note_links(chunks, facts)
+        ]
+        hierarchy_rows = [
+            {
+                "child_id": cid,
+                "parent_id": pid,
+                "child_name": cname,
+                "child_name_folded": fold(cname),
+                "parent_name": pname,
+                "parent_name_folded": fold(pname),
+            }
+            for cid, pid, cname, pname in extract_metric_hierarchy_edges(facts)
         ]
 
         def _tx(tx) -> None:
@@ -204,7 +231,7 @@ class Neo4jKnowledgeGraph:
                     UNWIND $rows AS row
                     MATCH (r:Report {id: $doc_id})
                     MERGE (m:Metric {id: row.metric_id})
-                    SET m.kind = 'Metric', m.name = row.metric_name
+                    SET m.kind = 'Metric', m.name = row.metric_name, m.name_folded = row.metric_name_folded
                     MERGE (f:Fact {id: row.id})
                     SET f += row.props
                     MERGE (r)-[:HAS_FACT]->(f)
@@ -217,6 +244,28 @@ class Neo4jKnowledgeGraph:
                     """,
                     doc_id=document.id,
                     rows=fact_rows,
+                )
+            if note_links:
+                tx.run(
+                    """
+                    UNWIND $links AS link
+                    MATCH (f:Fact {id: link.fact_id}), (c:Chunk {id: link.chunk_id})
+                    MERGE (f)-[rel:EXPLAINED_BY]->(c)
+                    SET rel.note_ref = link.note_ref
+                    """,
+                    links=note_links,
+                )
+            if hierarchy_rows:
+                tx.run(
+                    """
+                    UNWIND $rows AS row
+                    MERGE (child:Metric {id: row.child_id})
+                    SET child.kind = 'Metric', child.name = row.child_name, child.name_folded = row.child_name_folded
+                    MERGE (parent:Metric {id: row.parent_id})
+                    SET parent.kind = 'Metric', parent.name = row.parent_name, parent.name_folded = row.parent_name_folded
+                    MERGE (child)-[:SUB_ITEM_OF]->(parent)
+                    """,
+                    rows=hierarchy_rows,
                 )
             tx.run(self._PRUNE_ORPHANS_QUERY)
 
@@ -305,6 +354,7 @@ class Neo4jKnowledgeGraph:
                     "ticker": props.get("ticker"),
                     "year": props.get("year"),
                     "scope": props.get("scope", "unknown"),
+                    "accounting_standard": props.get("accounting_standard", "unknown"),
                 }
             )
         return reports
@@ -374,6 +424,10 @@ class Neo4jKnowledgeGraph:
         raw_value: str | None = None,
         quality: str | None = None,
         recognition_note: str | None = None,
+        suggested_value: float | None = None,
+        suggested_raw_value: str | None = None,
+        suggestion_note: str | None = None,
+        clear_suggestion: bool = False,
     ) -> FinancialFact | None:
         updates: dict[str, Any] = {}
         if value is not None:
@@ -384,6 +438,17 @@ class Neo4jKnowledgeGraph:
             updates["quality"] = quality
         if recognition_note is not None:
             updates["recognition_note"] = recognition_note
+        if clear_suggestion or (quality == "verified" and suggested_value is None):
+            updates["suggested_value"] = None
+            updates["suggested_raw_value"] = None
+            updates["suggestion_note"] = None
+        else:
+            if suggested_value is not None:
+                updates["suggested_value"] = float(suggested_value)
+            if suggested_raw_value is not None:
+                updates["suggested_raw_value"] = suggested_raw_value
+            if suggestion_note is not None:
+                updates["suggestion_note"] = suggestion_note
 
         def _tx(tx) -> dict[str, Any] | None:
             row = tx.run(
@@ -418,20 +483,81 @@ class Neo4jKnowledgeGraph:
         self._run_write(_tx)
 
     def metric_boost_chunks(
-        self, query_words: set[str], document_id: str | None = None
+        self,
+        query_words: set[str],
+        document_id: str | None = None,
+        *,
+        include_notes: bool = True,
+        include_subitems: bool = False,
     ) -> dict[str, float]:
         from .financial_tables import fold
+
+        tokens = sorted({tok for tok in query_words if tok})
+        if not tokens:
+            return {}
 
         def _tx(tx) -> list[dict[str, Any]]:
             rows = tx.run(
                 """
-                MATCH (m:Metric)<-[:MEASURES]-(f:Fact)-[:SUPPORTED_BY]->(c:Chunk)
-                WHERE $doc_id IS NULL OR f.document_id = $doc_id
+                MATCH (m:Metric)<-[:MEASURES]-(f:Fact)-[rel:SUPPORTED_BY|EXPLAINED_BY]->(c:Chunk)
+                WHERE ($doc_id IS NULL OR f.document_id = $doc_id)
+                  AND (m.name_folded IS NULL OR any(tok IN $tokens WHERE m.name_folded CONTAINS tok))
+                RETURN m.name AS metric_name, c.id AS chunk_id, type(rel) AS rel_type, 1.0 AS scale
+                """,
+                doc_id=document_id,
+                tokens=tokens,
+            ).data()
+            if include_subitems:
+                sub_rows = tx.run(
+                    """
+                    MATCH (parent:Metric)<-[:SUB_ITEM_OF]-(child:Metric)<-[:MEASURES]-(f:Fact)-[rel:SUPPORTED_BY|EXPLAINED_BY]->(c:Chunk)
+                    WHERE ($doc_id IS NULL OR f.document_id = $doc_id)
+                      AND (parent.name_folded IS NULL OR any(tok IN $tokens WHERE parent.name_folded CONTAINS tok))
+                    RETURN parent.name AS metric_name, c.id AS chunk_id, type(rel) AS rel_type, 0.7 AS scale
+                    """,
+                    doc_id=document_id,
+                    tokens=tokens,
+                ).data()
+                rows.extend(sub_rows)
+            return rows
+
+        boosts: dict[str, float] = {}
+        for row in self._run_read(_tx):
+            metric_name = row.get("metric_name") or ""
+            chunk_id = row.get("chunk_id")
+            rel_type = row.get("rel_type") or "SUPPORTED_BY"
+            scale = float(row.get("scale") or 1.0)
+            if not metric_name or not chunk_id:
+                continue
+            if rel_type == "EXPLAINED_BY" and not include_notes:
+                continue
+            words = set(fold(metric_name).split())
+            match = len(words & query_words) / max(len(words), 1)
+            if match >= 0.6:
+                weight = 0.45 if rel_type == "EXPLAINED_BY" else 0.35
+                boosts[chunk_id] = boosts.get(chunk_id, 0.0) + weight * match * scale
+        return boosts
+
+    def note_boost_chunks(
+        self, query_words: set[str], document_id: str | None = None
+    ) -> dict[str, float]:
+        from .financial_tables import fold
+
+        tokens = sorted({tok for tok in query_words if tok})
+        if not tokens:
+            return {}
+
+        def _tx(tx) -> list[dict[str, Any]]:
+            return tx.run(
+                """
+                MATCH (m:Metric)<-[:MEASURES]-(f:Fact)-[:EXPLAINED_BY]->(c:Chunk)
+                WHERE ($doc_id IS NULL OR f.document_id = $doc_id)
+                  AND (m.name_folded IS NULL OR any(tok IN $tokens WHERE m.name_folded CONTAINS tok))
                 RETURN m.name AS metric_name, c.id AS chunk_id
                 """,
                 doc_id=document_id,
+                tokens=tokens,
             ).data()
-            return rows
 
         boosts: dict[str, float] = {}
         for row in self._run_read(_tx):
@@ -441,8 +567,8 @@ class Neo4jKnowledgeGraph:
                 continue
             words = set(fold(metric_name).split())
             match = len(words & query_words) / max(len(words), 1)
-            if match >= 0.6:
-                boosts[chunk_id] = boosts.get(chunk_id, 0.0) + 0.35 * match
+            if match >= 0.5:
+                boosts[chunk_id] = boosts.get(chunk_id, 0.0) + 0.45 * match
         return boosts
 
     def export_document(self, document_id: str, limit: int = 250) -> dict[str, Any] | None:

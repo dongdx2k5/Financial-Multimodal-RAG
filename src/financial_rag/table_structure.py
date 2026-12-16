@@ -59,25 +59,32 @@ def _overlap_fraction(text_box, cell_box):
     return intersection.get_area() / pymupdf.Rect(text_box).get_area()
 
 
-def assign_text_to_cells(cells, lines):
+def assign_text_to_cells(cells, lines, *, return_ambiguous: bool = False):
     """Assign each OCR region at most once; reject regions crossing cell borders.
 
     A whole-line detector may return several columns as one box. Splitting its
     string by spaces would fabricate coordinates, so it is deliberately omitted.
     All omitted text remains available in the parent page's ordinary OCR output.
+
+    When ``return_ambiguous=True``, returns
+    ``(cells, warnings, ambiguous_lines, ambiguous_cell_indices)`` where
+    ``ambiguous_cell_indices`` lists empty cells intersecting ambiguous boxes.
     """
     assigned = [[] for _ in cells]
     unmatched = 0
-    ambiguous = 0
+    ambiguous_lines = []
     for line in _lines(lines):
         matches = sorted(
             ((_overlap_fraction(line["bbox"], cell["bbox"]), i) for i, cell in enumerate(cells)),
             reverse=True,
         )
-        if not matches or matches[0][0] < 0.60:
+        covered = sum(score for score, _ in matches if score >= 0.10)
+        if not matches or covered < 0.60:
             unmatched += 1
         elif len(matches) > 1 and matches[1][0] >= 0.20:
-            ambiguous += 1
+            ambiguous_lines.append(line)
+        elif matches[0][0] < 0.60:
+            unmatched += 1
         else:
             assigned[matches[0][1]].append(line)
     result = []
@@ -94,11 +101,31 @@ def assign_text_to_cells(cells, lines):
                 else None,
             }
         )
+    ambiguous = len(ambiguous_lines)
+    ambiguous_cell_indices = []
+    if ambiguous_lines:
+        for idx, cell in enumerate(result):
+            if cell["text"].strip():
+                continue
+            cell_rect = pymupdf.Rect(cell["bbox"])
+            cell_area = max(cell_rect.get_area(), 1e-6)
+            for line in ambiguous_lines:
+                inter = cell_rect & pymupdf.Rect(line["bbox"])
+                if inter.is_empty or inter.width < 2 or inter.height < 2:
+                    continue
+                if (
+                    _overlap_fraction(line["bbox"], cell["bbox"]) >= 0.05
+                    or inter.get_area() / cell_area >= 0.05
+                ):
+                    ambiguous_cell_indices.append(idx)
+                    break
     warnings = []
     if unmatched:
         warnings.append(f"{unmatched} vùng chữ chưa ghép được vào ô; giữ trong OCR trang.")
     if ambiguous:
         warnings.append(f"{ambiguous} vùng chữ giao nhiều ô; không tự chia hoặc đoán cột.")
+    if return_ambiguous:
+        return result, warnings, ambiguous_lines, ambiguous_cell_indices
     return result, warnings
 
 
@@ -227,7 +254,85 @@ class SLANetTableBackend:
             raise TableStructureError(f"Không khởi tạo được SLANet_plus: {exc}") from exc
         return self._engine
 
-    def extract_tables(self, page, lines, regions=None):
+    def _recover_ambiguous_cells(self, page, bounds, cells, cell_indices, cell_recognizer):
+        """Crop clean RGB cell regions for empty ambiguous cells and batch-recognize them."""
+        if not cell_indices or cell_recognizer is None:
+            return 0, None
+        recognize_fn = (
+            cell_recognizer.recognize_images
+            if hasattr(cell_recognizer, "recognize_images")
+            else cell_recognizer
+        )
+        try:
+            from PIL import Image
+        except ImportError:
+            Image = None
+        import numpy as np
+
+        crop_scale = max(self.dpi, 200) / 72.0
+        pad = 2.0
+        crops = []
+        target_indices = []
+        for idx in cell_indices:
+            x0, y0, x1, y1 = cells[idx]["bbox"]
+            clip = (
+                pymupdf.Rect(
+                    max(bounds.x0, x0 - pad),
+                    max(bounds.y0, y0 - pad),
+                    min(bounds.x1, x1 + pad),
+                    min(bounds.y1, y1 + pad),
+                )
+                & bounds
+            )
+            if clip.is_empty or clip.width < 2 or clip.height < 2:
+                continue
+            pix = page.get_pixmap(
+                matrix=pymupdf.Matrix(crop_scale, crop_scale),
+                clip=clip,
+                colorspace=pymupdf.csRGB,
+                alpha=False,
+            )
+            if pix.width < 2 or pix.height < 2:
+                continue
+            if Image is not None:
+                crop = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            else:
+                crop = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+                    pix.height, pix.width, 3
+                ).copy()
+            crops.append(crop)
+            target_indices.append(idx)
+
+        if not crops:
+            return 0, None
+
+        try:
+            predictions = recognize_fn(crops)
+        except Exception as exc:  # noqa: BLE001 - optional OCR callback failure degrades safely
+            return 0, f"Cell-level OCR dự phòng thất bại: {exc}"
+
+        if len(predictions) != len(target_indices):
+            return 0, "Cell-level OCR trả số kết quả không khớp số ô đã cắt."
+
+        recovered = 0
+        for idx, pred in zip(target_indices, predictions, strict=True):
+            if isinstance(pred, tuple):
+                raw_text = pred[0]
+                raw_conf = pred[1] if len(pred) > 1 else None
+            else:
+                raw_text, raw_conf = pred, None
+            text = str(raw_text or "").strip()
+            if not text:
+                continue
+            conf = float(raw_conf) if raw_conf is not None else None
+            if conf is not None and (not math.isfinite(conf) or not 0 <= conf <= 1):
+                conf = None
+            cells[idx]["text"] = text
+            cells[idx]["confidence"] = conf
+            recovered += 1
+        return recovered, None
+
+    def extract_tables(self, page, lines, regions=None, cell_recognizer=None):
         """Return structured dictionaries; optional regions are unrotated PDF boxes.
 
         Explicit regions are ideal for the benchmark. Otherwise PyMuPDF detections
@@ -290,7 +395,19 @@ class SLANetTableBackend:
                         "Unexpected RapidTable output; expected version 3.x."
                     ) from exc
                 inside = [line for line in lines if _overlap_fraction(line["bbox"], region) >= 0.6]
-                cells, warnings = assign_text_to_cells(cells, inside)
+                cells, warnings, _, ambiguous_cells = assign_text_to_cells(
+                    cells, inside, return_ambiguous=True
+                )
+                if ambiguous_cells and cell_recognizer is not None:
+                    recovered, rec_warn = self._recover_ambiguous_cells(
+                        page, bounds, cells, ambiguous_cells, cell_recognizer
+                    )
+                    if recovered > 0:
+                        warnings.append(
+                            f"Đã khôi phục {recovered} ô trống giao nhiều cột bằng cell-level OCR."
+                        )
+                    if rec_warn:
+                        warnings.append(rec_warn)
                 warnings.insert(0, "Cấu trúc bảng thử nghiệm; chưa xác minh ô, kỳ và đơn vị.")
                 if region_source == "statement_heuristic":
                     warnings.append(

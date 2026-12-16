@@ -1,6 +1,6 @@
 """General-purpose structured table grid, Markdown, JSON, and FinancialFact converter.
 
-Works across arbitrary financial report tables without requiring Circular 200 line codes.
+Works across arbitrary financial report tables without requiring Circular 200 / Circular 99 line codes.
 """
 
 from __future__ import annotations
@@ -154,7 +154,11 @@ def _detect_header_row_count(grid: list[list[str]]) -> int:
     header_rows = 1
     if len(grid) >= 3:
         second_row = grid[1]
-        second_has_numbers = sum(parse_table_number(c) is not None for c in second_row[1:])
+        second_has_numbers = sum(
+            parse_table_number(c) is not None
+            and not re.fullmatch(r"(?:19|20)\d{2}", (c or "").strip())
+            for c in second_row[1:]
+        )
         second_has_period = any(
             _YEAR.search(c or "") or _DATE_DMY.search(c or "") or _QUARTER.search(c or "")
             for c in second_row
@@ -217,6 +221,32 @@ def _parse_column_period(
     return text, default_year, None
 
 
+def _build_column_headers(
+    grid: list[list[str]],
+    header_rows: int,
+    cells: list[TableCell] | None = None,
+) -> list[str]:
+    num_cols = len(grid[0]) if grid else 0
+    if not num_cols:
+        return []
+    header_matrix = [
+        [grid[r][c].strip() if c < len(grid[r]) else "" for c in range(num_cols)]
+        for r in range(min(header_rows, len(grid)))
+    ]
+    if cells:
+        for cell in cells:
+            text = re.sub(r"\s+", " ", cell.text or "").strip()
+            if cell.row < len(header_matrix) and cell.col_span > 1 and text:
+                for cc in range(cell.col, min(num_cols, cell.col + cell.col_span)):
+                    if not header_matrix[cell.row][cc]:
+                        header_matrix[cell.row][cc] = text
+    columns: list[str] = []
+    for col_idx in range(num_cols):
+        parts = [header_matrix[r][col_idx] for r in range(len(header_matrix)) if header_matrix[r][col_idx]]
+        columns.append(" ".join(parts) if parts else f"col_{col_idx + 1}")
+    return columns
+
+
 def structured_table_to_json(
     table: StructuredTable,
     *,
@@ -226,15 +256,7 @@ def structured_table_to_json(
 ) -> dict[str, Any]:
     grid = table_cells_to_grid(table.cells)
     header_rows = _detect_header_row_count(grid)
-    num_cols = len(grid[0]) if grid else 0
-    columns: list[str] = []
-    for col_idx in range(num_cols):
-        parts = [
-            grid[r][col_idx].strip()
-            for r in range(header_rows)
-            if col_idx < len(grid[r]) and grid[r][col_idx].strip()
-        ]
-        columns.append(" ".join(parts) if parts else f"col_{col_idx + 1}")
+    columns = _build_column_headers(grid, header_rows, table.cells)
 
     metric_col = _detect_metric_col(grid, header_rows)
     header_text = " ".join(columns)
@@ -296,14 +318,7 @@ def extract_facts_from_structured_table(chunk: Chunk) -> list[FinancialFact]:
 
     header_rows = _detect_header_row_count(grid)
     num_cols = len(grid[0])
-    columns: list[str] = []
-    for col_idx in range(num_cols):
-        parts = [
-            grid[r][col_idx].strip()
-            for r in range(header_rows)
-            if col_idx < len(grid[r]) and grid[r][col_idx].strip()
-        ]
-        columns.append(" ".join(parts) if parts else f"col_{col_idx + 1}")
+    columns = _build_column_headers(grid, header_rows, chunk.table_cells or None)
 
     metric_col = _detect_metric_col(grid, header_rows)
     unit = chunk.table_unit or detect_table_unit(" ".join(columns) + " " + chunk.text[:300])
@@ -388,12 +403,15 @@ def extract_facts_from_structured_table(chunk: Chunk) -> list[FinancialFact]:
                     period_kind=period_kind,
                     scope=chunk.scope,
                     statement="table",
-                    bbox=cell_obj.bbox if cell_obj is not None else chunk.bbox,
+                    bbox=cell_obj.bbox
+                    if (cell_obj is not None and cell_obj.bbox is not None)
+                    else chunk.bbox,
                     extraction_method="structured_table",
                     confidence=float(cell_obj.confidence)
                     if cell_obj is not None and cell_obj.confidence is not None
                     else 0.72,
                     quality=quality,
+                    accounting_standard=chunk.accounting_standard,
                 )
             )
     return facts
