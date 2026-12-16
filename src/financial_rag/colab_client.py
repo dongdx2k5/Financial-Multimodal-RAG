@@ -139,8 +139,73 @@ def _extract_citations(text: str) -> list[int]:
     return citations
 
 
-def validate_output(output: str, evidence: list, question: str = "") -> str | None:
-    """Conservative lexical guard ensuring all numbers and citations match evidence."""
+_TRAILING_MULTI_NUM_RE = re.compile(
+    r"\s+(?:\(?-?\d[\d.,]*\)?|[-–—])\s+(?:\(?-?\d[\d.,]*\)?|[-–—])\s*$"
+)
+_TRAILING_STMT_VALUE_RE = re.compile(
+    r"[:\s]\(?-?\d{1,3}(?:[.,]\d{3})+\)?(?:\s*(?:VND|đồng|USD))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_explanatory_prose_evidence(ev) -> bool:
+    """Return True when Evidence looks like explanatory narrative text rather than numeric tables."""
+    if getattr(ev, "extraction_method", "text") != "text":
+        return False
+    if getattr(ev, "financial_rows", None):
+        return False
+    text = (getattr(ev, "text", "") or "").strip()
+    if not text:
+        return False
+    has_stmt_fact = any(
+        getattr(fact, "statement", None) in {"balance", "income", "cashflow"}
+        for fact in (getattr(ev, "graph_facts", None) or [])
+    )
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("|", "=====")):
+            continue
+        if _TRAILING_MULTI_NUM_RE.search(line):
+            continue
+        if not line.endswith(".") and _TRAILING_STMT_VALUE_RE.search(line):
+            continue
+        cleaned = re.sub(r"\[\d+(?:\s*,\s*\d+)*\]", " ", line)
+        cleaned = re.sub(r"(?<!\w)\(?-?\d+(?:[.,]\d+)*%?\)?(?!\w)", " ", cleaned)
+        alpha_words = re.findall(r"[A-Za-zÀ-ỹĐđ]{2,}", cleaned)
+        prose_text = " ".join(alpha_words)
+        if line.isupper() and len(alpha_words) < 12:
+            continue
+        if has_stmt_fact and len(alpha_words) < 10:
+            continue
+        if len(alpha_words) >= 7 and len(prose_text) >= 35:
+            return True
+    return False
+
+
+def _expand_computed_number_variants(computed_numbers: set[str] | None) -> set[str]:
+    allowed: set[str] = set()
+    if not computed_numbers:
+        return allowed
+    for raw in computed_numbers:
+        for tok in re.findall(r"(?<!\w)\d+(?:[.,]\d+)*(?!\w)", str(raw)):
+            allowed.add(tok)
+            if "," in tok and "." in tok:
+                allowed.add(tok.translate(str.maketrans({",": ".", ".": ","})))
+            elif tok.count(",") == 1:
+                allowed.add(tok.replace(",", "."))
+            elif tok.count(".") == 1:
+                allowed.add(tok.replace(".", ","))
+    return allowed
+
+
+def validate_output(
+    output: str,
+    evidence: list,
+    question: str = "",
+    *,
+    computed_numbers: set[str] | None = None,
+) -> str | None:
+    """Conservative guard verifying citations, numbers (including Decimal results), and causal prose."""
     citations = _extract_citations(output)
     if not output.strip() or not citations or any(n < 1 or n > len(evidence) for n in citations):
         return "Phản hồi Colab thiếu trích dẫn hợp lệ; đang trả bằng chứng gốc."
@@ -155,15 +220,23 @@ def validate_output(output: str, evidence: list, question: str = "") -> str | No
             "khong neu",
             "khong the xac dinh",
         ]
-        if any(
-            not any(term in fold(line) for term in abstentions)
-            for line in output.splitlines()
-            if line.strip()
-        ):
-            return (
-                "Chưa xác minh được lập luận nguyên nhân; chỉ hiển thị bằng chứng gốc, "
-                "không suy biến động số liệu thành nguyên nhân."
-            )
+        for line in output.splitlines():
+            if not line.strip():
+                continue
+            if any(term in fold(line) for term in abstentions):
+                continue
+            line_refs = _extract_citations(line)
+            if not line_refs:
+                return (
+                    "Chưa xác minh được lập luận nguyên nhân; chỉ hiển thị bằng chứng gốc, "
+                    "không suy biến động số liệu thành nguyên nhân."
+                )
+            if not any(is_explanatory_prose_evidence(evidence[n - 1]) for n in line_refs):
+                return (
+                    "Chưa xác minh được lập luận nguyên nhân; chỉ hiển thị bằng chứng gốc, "
+                    "không suy biến động số liệu thành nguyên nhân."
+                )
+    computed_allowed = _expand_computed_number_variants(computed_numbers)
     for paragraph in output.splitlines():
         if not paragraph.strip():
             continue
@@ -173,7 +246,7 @@ def validate_output(output: str, evidence: list, question: str = "") -> str | No
         values = re.findall(r"(?<!\w)\d+(?:[.,]\d+)*(?!\w)", prose)
         if values:
             source = " ".join(evidence[n - 1].text for n in refs)
-            allowed = set(re.findall(r"(?<!\w)\d+(?:[.,]\d+)*(?!\w)", source))
+            allowed = set(re.findall(r"(?<!\w)\d+(?:[.,]\d+)*(?!\w)", source)) | computed_allowed
             if any(value not in allowed for value in values):
                 return "Phản hồi Colab nêu số không đối chiếu được với nguồn được dẫn; đang trả bằng chứng gốc."
     return None
@@ -215,6 +288,50 @@ def parse_intent(settings, question: str, metrics: list[dict[str, str]]) -> dict
             "/v1/qa/parse_intent",
             {"question": question, "metrics": metrics},
         )
+    finally:
+        _generation_lock.release()
+
+
+def plan_formula(
+    settings, question: str, fact_candidates: list[dict[str, Any]]
+) -> dict[str, Any]:
+    remote_base(settings)
+    if not fact_candidates:
+        return {
+            "supported": False,
+            "expression": None,
+            "used_vars": [],
+            "result_unit": "%",
+            "label": "",
+            "reason": "Không có dữ kiện tài chính ứng viên.",
+        }
+    lock_timeout = max(0.0, float(getattr(settings, "colab_lock_timeout", 3.0)))
+    if not _generation_lock.acquire(timeout=lock_timeout):
+        raise ColabGPUError("Colab GPU đang bận.")
+    try:
+        payload = _post_json(
+            settings,
+            "/v1/qa/plan_formula",
+            {"question": question, "facts": fact_candidates},
+        )
+        if not isinstance(payload, dict):
+            raise ColabGPUError("Colab GPU trả kế hoạch công thức không hợp lệ.")
+        return {
+            "supported": bool(payload.get("supported", False)),
+            "expression": (
+                payload.get("expression")
+                if isinstance(payload.get("expression"), str)
+                else None
+            ),
+            "used_vars": [
+                str(v) for v in (payload.get("used_vars") or []) if isinstance(v, str)
+            ],
+            "result_unit": str(payload.get("result_unit") or "%"),
+            "label": str(payload.get("label") or ""),
+            "reason": (
+                payload.get("reason") if isinstance(payload.get("reason"), str) else None
+            ),
+        }
     finally:
         _generation_lock.release()
 
@@ -269,3 +386,32 @@ def embed_texts(settings, texts: list[str]) -> list[list[float]]:
     if not isinstance(vectors, list) or len(vectors) != len(texts):
         raise ColabGPUError("Colab GPU trả số lượng vector embedding không khớp.")
     return vectors
+
+
+def rerank_passages(
+    settings,
+    query: str,
+    passages: list[str],
+    top_n: int | None = None,
+) -> list[tuple[int, float]]:
+    if not passages or not query.strip():
+        return []
+    body: dict[str, Any] = {"query": query, "passages": passages}
+    if top_n is not None:
+        body["top_n"] = int(top_n)
+    payload = _post_json(settings, "/v1/rerank", body)
+    scores = payload.get("scores")
+    ranked = payload.get("ranked_indices")
+    if not isinstance(scores, list) or len(scores) != len(passages) or not isinstance(ranked, list):
+        raise ColabGPUError("Colab GPU trả kết quả rerank không hợp lệ.")
+    pairs: list[tuple[int, float]] = []
+    seen: set[int] = set()
+    for raw_idx in ranked:
+        if not isinstance(raw_idx, int) or isinstance(raw_idx, bool):
+            raise ColabGPUError("Colab GPU trả chỉ số rerank không hợp lệ.")
+        if 0 <= raw_idx < len(passages) and raw_idx not in seen:
+            seen.add(raw_idx)
+            pairs.append((raw_idx, float(scores[raw_idx])))
+    if top_n is not None and top_n >= 0:
+        return pairs[:top_n]
+    return pairs

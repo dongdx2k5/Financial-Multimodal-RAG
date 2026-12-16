@@ -441,6 +441,62 @@ class KnowledgeGraph:
                         boosts[target] = boosts.get(target, 0.0) + 0.45 * match
         return boosts
 
+    def linked_context_chunk_ids(
+        self, chunk_ids: list[str], document_id: str | None = None, limit: int = 3
+    ) -> list[str]:
+        """Return 1-hop EXPLAINED_BY / SUPPORTED_BY sibling chunk IDs (note <-> table)."""
+        if not chunk_ids or limit <= 0:
+            return []
+        seed_order = [cid for cid in chunk_ids if cid]
+        seed_set = set(seed_order)
+        rank = {cid: idx for idx, cid in enumerate(seed_order)}
+        candidates: list[tuple[int, int, str]] = []
+        for src_id in seed_order:
+            if src_id not in self.graph or self.graph.nodes[src_id].get("kind") != "Chunk":
+                continue
+            src_rank = rank[src_id]
+            for fact_id in self.graph.predecessors(src_id):
+                f_attrs = self.graph.nodes.get(fact_id, {})
+                if f_attrs.get("kind") != "Fact":
+                    continue
+                if document_id is not None and f_attrs.get("document_id") != document_id:
+                    continue
+                in_rels = {
+                    edata.get("relation")
+                    for edata in self.graph.get_edge_data(fact_id, src_id, default={}).values()
+                }
+                for direction, required_in, required_out in (
+                    (0, "SUPPORTED_BY", "EXPLAINED_BY"),
+                    (1, "EXPLAINED_BY", "SUPPORTED_BY"),
+                ):
+                    if required_in not in in_rels:
+                        continue
+                    for dst_id in self.graph.successors(fact_id):
+                        if dst_id in seed_set:
+                            continue
+                        d_attrs = self.graph.nodes.get(dst_id, {})
+                        if d_attrs.get("kind") != "Chunk":
+                            continue
+                        if document_id is not None and d_attrs.get("document_id") != document_id:
+                            continue
+                        out_rels = {
+                            edata.get("relation")
+                            for edata in self.graph.get_edge_data(fact_id, dst_id, default={}).values()
+                        }
+                        if required_out in out_rels:
+                            candidates.append((src_rank, direction, dst_id))
+        candidates.sort()
+        seen: set[str] = set()
+        result: list[str] = []
+        for _, _, dst_id in candidates:
+            if dst_id in seen:
+                continue
+            seen.add(dst_id)
+            result.append(dst_id)
+            if len(result) >= limit:
+                break
+        return result
+
     def export_document(self, document_id: str, limit: int = 250) -> dict[str, Any] | None:
         graph = self.graph
         if graph.nodes.get(document_id, {}).get("kind") != "Report":

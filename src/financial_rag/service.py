@@ -1,22 +1,66 @@
 import json
 import re
 import shutil
+from decimal import Decimal
 from pathlib import Path
 from threading import RLock
+from typing import Any
 
-from .calculator import calculate
+from .calculator import calculate, evaluate_formula
 from .config import Settings
 from .extraction import FinancialFactExtractor
 from .graph import KnowledgeGraph
 from .ingestion import Chunker, DocumentLoader, _sha256_file
-from .models import AskResponse, FinancialFact
+from .models import AskResponse, Evidence, FinancialFact
 from .retrieval import HybridRetriever
 from .sqlite_store import FinancialSQLiteStore
 from .storage import atomic_json
 
+_CALCULATION_RE = re.compile(
+    r"(?:\btinh\s+toan\b|\bty\s+le\b|\bty\s+suat\b|\bty\s+trong\b|\bhe\s+so\b"
+    r"|\bbien\s+(?:loi\s+nhuan|lai|hoat\s+dong)\b"
+    r"|\broa\b|\broe\b|\bros\b|\bebitda?\b|\bvon\s+luu\s+dong\b"
+    r"|\btang\s+truong\b|\bchenh\s+lech\b|\bso\s+voi\b|\bso\s+sanh\b"
+    r"|\bphan\s+tram\b|%|\btrung\s+binh\b|\bbinh\s+quan\b"
+    r"|\btong\s+.+\s+(?:va|voi)\b|\bhieu\s+.+\s+(?:va|voi)\b)"
+)
+
+
+def _looks_like_calculation_question(folded_q: str, raw_question: str = "") -> bool:
+    if _CALCULATION_RE.search(folded_q):
+        return True
+    if "tình " in raw_question.lower() or "tinh hinh" in folded_q or "tinh trang" in folded_q:
+        return False
+    return bool(
+        re.search(r"\btinh\b(?!\s+hinh\b|\s+trang\b)", folded_q)
+        and (
+            re.search(r"\s/\s", folded_q)
+            or any(term in folded_q for term in ("bao nhieu", "tang ", "giam ", "gia tri"))
+        )
+    )
+
+
+def _truncate_clean_boundary(text: str, max_chars: int) -> str:
+    """Truncate text on a line, sentence, or whitespace boundary without cutting mid-sentence."""
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    window = cleaned[:max_chars]
+    min_cut = int(max_chars * 0.5)
+    nl_pos = window.rfind("\n")
+    if nl_pos >= min_cut:
+        return window[:nl_pos].rstrip()
+    sent_matches = list(re.finditer(r"(?<!\d)[.;!?](?:\s|$)", window))
+    if sent_matches and sent_matches[-1].start() >= min_cut:
+        return window[: sent_matches[-1].start() + 1].rstrip()
+    ws_pos = window.rfind(" ")
+    if ws_pos >= int(max_chars * 0.35):
+        return window[:ws_pos].rstrip()
+    return window.rstrip()
+
 
 def _focus_evidence_text(question: str, text: str, max_chars: int = 650) -> str:
-    """Keep the most relevant lines of a long evidence chunk to sharpen LLM synthesis."""
+    """Keep the most relevant lines/sentences of an evidence chunk on clean boundaries."""
     cleaned = (text or "").strip()
     if len(cleaned) <= max_chars:
         return cleaned
@@ -30,12 +74,19 @@ def _focus_evidence_text(question: str, text: str, max_chars: int = 650) -> str:
         for tok in re.findall(r"\w+", fold(_bilingual_expand(expand_query(question))))
         if len(tok) >= 2
     }
-    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
-    if len(lines) <= 2:
-        return cleaned[:max_chars]
+    raw_lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    units: list[str] = []
+    for ln in raw_lines:
+        if len(ln) > max(320, max_chars // 2) and not ln.startswith("|"):
+            parts = [p.strip() for p in re.split(r"(?<=(?<!\d)[.!?])\s+", ln) if p.strip()]
+            units.extend(parts or [ln])
+        else:
+            units.append(ln)
+    if len(units) <= 2:
+        return _truncate_clean_boundary(cleaned, max_chars)
 
     scored: list[tuple[int, int, str]] = []
-    for idx, line in enumerate(lines):
+    for idx, line in enumerate(units):
         if is_noise_metric(line):
             continue
         folded_line = fold(line)
@@ -46,25 +97,31 @@ def _focus_evidence_text(question: str, text: str, max_chars: int = 650) -> str:
         scored.append((overlap * 4 + has_num + is_header, idx, line))
 
     if not scored:
-        return cleaned[:max_chars]
+        return _truncate_clean_boundary(cleaned, max_chars)
 
     top = sorted(scored, key=lambda item: (-item[0], item[1]))
     chosen_indices: set[int] = set()
     budget = 0
     for _, idx, line in top:
+        if len(line) > max_chars and not chosen_indices:
+            return _truncate_clean_boundary(line, max_chars)
         if budget + len(line) + 1 > max_chars and chosen_indices:
+            continue
+        if budget + len(line) + 1 > max_chars:
             continue
         chosen_indices.add(idx)
         budget += len(line) + 1
         if (
             idx > 0
             and idx - 1 not in chosen_indices
-            and not is_noise_metric(lines[idx - 1])
-            and budget + len(lines[idx - 1]) + 1 <= max_chars
+            and not is_noise_metric(units[idx - 1])
+            and budget + len(units[idx - 1]) + 1 <= max_chars
         ):
             chosen_indices.add(idx - 1)
-            budget += len(lines[idx - 1]) + 1
-    return "\n".join(lines[i] for i in sorted(chosen_indices)) or cleaned[:max_chars]
+            budget += len(units[idx - 1]) + 1
+    if not chosen_indices:
+        return _truncate_clean_boundary(cleaned, max_chars)
+    return "\n".join(units[i] for i in sorted(chosen_indices))
 
 
 class FinancialRAGService:
@@ -530,8 +587,17 @@ class FinancialRAGService:
         )
         evidence = []
         needs_remote_dense = False
+        needs_remote_rerank = False
         with self.lock:
-            from .answers import INTENTS, answer_from_intent_payload, factual_answer
+            from .answers import (
+                INTENTS,
+                answer_from_intent_payload,
+                decimal_vi,
+                factual_answer,
+                matches_numeric_source,
+                number,
+                structured_table_or_chart_answer,
+            )
             from .financial_tables import fold
 
             reports = {chunk.document_id for chunk in self.retriever.chunks}
@@ -569,44 +635,86 @@ class FinancialRAGService:
                 elif exact.answer_status == "evidence_only":
                     exact.answer_status = "insufficient_evidence"
                     exact.reason_code = exact.reason_code or "fact_validation_failed"
-                exact.steps = [
-                    "Giới hạn dữ kiện trong báo cáo: " + str(document_id),
-                    "Nhận diện chỉ tiêu và yêu cầu bằng bộ luật trong answers.py.",
-                    "Kiểm tra kỳ, phạm vi, đơn vị, dữ kiện trùng và chất lượng trích xuất.",
-                    "Tính bằng calculator.py và điền mẫu có nguồn."
-                    if exact.mode == "calculation"
-                    else "Điền mẫu từ dữ kiện có nguồn."
-                    if exact.mode == "structured"
-                    else "Dừng trả lời vì chưa vượt qua điều kiện kiểm tra.",
-                ]
+                if not exact.steps:
+                    exact.steps = [
+                        "Giới hạn dữ kiện trong báo cáo: " + str(document_id),
+                        "Nhận diện chỉ tiêu và yêu cầu bằng bộ luật trong answers.py.",
+                        "Kiểm tra kỳ, phạm vi, đơn vị, dữ kiện trùng và chất lượng trích xuất.",
+                        "Tính bằng calculator.py và điền mẫu có nguồn."
+                        if exact.mode == "calculation"
+                        else "Điền mẫu từ dữ kiện có nguồn."
+                        if exact.mode == "structured"
+                        else "Dừng trả lời vì chưa vượt qua điều kiện kiểm tra.",
+                    ]
                 return exact
+            table_or_chart = structured_table_or_chart_answer(self, question, document_id)
+            if table_or_chart:
+                return table_or_chart
             has_vector_store = hasattr(self.store, "search_embeddings")
             needs_remote_dense = bool(
                 self.settings.colab_embeddings_enabled
                 and self.settings.colab_gpu_url
                 and (self.retriever.embeddings or has_vector_store)
             )
-            if not needs_remote_dense:
+            needs_remote_rerank = bool(
+                self.settings.colab_rerank_enabled and self.settings.colab_gpu_url
+            )
+            if not needs_remote_dense and not needs_remote_rerank:
                 evidence = self.retriever.search(question, target_k, document_id)
 
-        if needs_remote_dense:
+        if needs_remote_dense or needs_remote_rerank:
             precomputed_vec: list[float] | None = None
-            try:
-                from .colab_client import ColabGPUError, embed_texts
+            if needs_remote_dense:
+                try:
+                    from .colab_client import ColabGPUError, embed_texts
 
-                q_vecs = embed_texts(self.settings, [question])
-                if q_vecs:
-                    precomputed_vec = q_vecs[0]
-            except ColabGPUError:
-                precomputed_vec = None
+                    q_vecs = embed_texts(self.settings, [question])
+                    if q_vecs:
+                        precomputed_vec = q_vecs[0]
+                except ColabGPUError:
+                    precomputed_vec = None
+            cand_k = (
+                max(target_k, self.settings.colab_rerank_candidates)
+                if needs_remote_rerank
+                else target_k
+            )
             with self.lock:
                 evidence = self.retriever.search(
                     question,
-                    target_k,
+                    cand_k,
                     document_id,
                     enable_dense=precomputed_vec is not None,
                     dense_query_vector=precomputed_vec,
+                    enable_rerank=False,
+                    enable_graph_expand=None if not needs_remote_rerank else False,
                 )
+            if needs_remote_rerank and evidence:
+                from .colab_client import ColabGPUError, rerank_passages
+
+                try:
+                    ranked = rerank_passages(
+                        self.settings,
+                        question,
+                        [item.text for item in evidence],
+                        top_n=target_k,
+                    )
+                except ColabGPUError:
+                    warnings.append(
+                        "Reranker trên Colab tạm lỗi hoặc bận; đã dùng xếp hạng hybrid cục bộ."
+                    )
+                    ranked = []
+                if ranked:
+                    evidence = [
+                        evidence[pos].model_copy(update={"score": float(rscore)})
+                        for pos, rscore in ranked[:target_k]
+                    ]
+                else:
+                    evidence = evidence[:target_k]
+                if self.settings.graph_expand_context and evidence:
+                    with self.lock:
+                        evidence = self.retriever.expand_with_graph_context(
+                            evidence, document_id=document_id, max_extra=2
+                        )
 
         if not evidence:
             if use_llm and not self.settings.colab_gpu_url:
@@ -661,10 +769,151 @@ class FinancialRAGService:
                 except colab_client.ColabGPUError as exc:
                     warnings.append(f"Colab intent parser không khả dụng: {exc}")
 
-            evidence_text = "\n\n".join(
-                f"[{i}] Trang {item.page}: {_focus_evidence_text(question, item.text)}"
-                for i, item in enumerate(evidence, 1)
+                folded_q = fold(question)
+                if _looks_like_calculation_question(folded_q, question):
+                    q_tokens = {tok for tok in re.findall(r"\w+", folded_q) if len(tok) >= 2}
+                    with self.lock:
+                        all_doc_facts = self.graph.get_facts(document_id)
+                    scored_facts: list[tuple[int, int, FinancialFact]] = []
+                    for idx_f, fact in enumerate(all_doc_facts):
+                        f_tokens = set(re.findall(r"\w+", fold(fact.metric)))
+                        if fact.period_label:
+                            f_tokens.update(re.findall(r"\w+", fold(fact.period_label)))
+                        overlap = len(q_tokens & f_tokens)
+                        stmt_bonus = 1 if fact.statement in {"balance", "income", "cashflow"} else 0
+                        verified_bonus = 1 if fact.quality != "needs_review" else -5
+                        scored_facts.append((overlap * 3 + stmt_bonus + verified_bonus, -idx_f, fact))
+                    scored_facts.sort(key=lambda it: (-it[0], -it[1]))
+                    selected_facts = [it[2] for it in scored_facts[:25]]
+                    var_to_fact_id: dict[str, str] = {}
+                    facts_by_id: dict[str, FinancialFact] = {}
+                    candidate_payload: list[dict[str, Any]] = []
+                    for var_idx, fact in enumerate(selected_facts):
+                        var_name = f"f{var_idx}"
+                        var_to_fact_id[var_name] = fact.id
+                        facts_by_id[fact.id] = fact
+                        candidate_payload.append(
+                            {
+                                "var": var_name,
+                                "fact_id": fact.id,
+                                "metric": fact.metric,
+                                "metric_code": fact.metric_code,
+                                "statement": fact.statement,
+                                "period_label": fact.period_label,
+                                "unit": fact.unit,
+                                "scope": fact.scope,
+                                "quality": fact.quality,
+                            }
+                        )
+                    if candidate_payload:
+                        try:
+                            plan = colab_client.plan_formula(
+                                self.settings, question, candidate_payload
+                            )
+                            if plan.get("supported") and plan.get("expression"):
+                                with self.lock:
+                                    calc_res = evaluate_formula(
+                                        plan["expression"],
+                                        facts_by_id,
+                                        result_unit=plan.get("result_unit") or "%",
+                                        var_to_fact_id=var_to_fact_id,
+                                    )
+                                    used_facts = [
+                                        FinancialFact.model_validate(fd)
+                                        for fd in calc_res["facts"]
+                                    ]
+                                    chunk_map = {c.id: c for c in self.retriever.chunks}
+                                    calc_evidence: list[Evidence] = []
+                                    provenance_ok = True
+                                    for fact in used_facts:
+                                        ch = chunk_map.get(fact.chunk_id)
+                                        if (
+                                            ch is None
+                                            or ch.document_id != document_id
+                                            or ch.page != fact.page
+                                            or ch.source != fact.source
+                                            or not matches_numeric_source(fact, ch)
+                                        ):
+                                            provenance_ok = False
+                                            break
+                                        calc_evidence.append(
+                                            Evidence(
+                                                chunk_id=ch.id,
+                                                source=ch.source,
+                                                page=ch.page,
+                                                text=ch.text,
+                                                score=1.0,
+                                                graph_facts=[fact],
+                                                document_id=document_id,
+                                                source_url=f"/documents/{document_id}/file#page={ch.page}",
+                                                bbox=fact.bbox or ch.bbox,
+                                                extraction_method=fact.extraction_method,
+                                            )
+                                        )
+                                if not provenance_ok:
+                                    warnings.append(
+                                        "Công thức được lập kế hoạch có dữ kiện chưa khớp bằng chứng nguồn; chuyển sang đối chiếu bằng chứng."
+                                    )
+                                else:
+                                    dec_val = Decimal(calc_res["value"])
+                                    label = (plan.get("label") or "Kết quả tính toán").strip()
+                                    refs = " ".join(f"[{i}]" for i in range(1, len(used_facts) + 1))
+                                    ans_text = (
+                                        f"{label}: {decimal_vi(dec_val)} {calc_res['unit']} {refs}.\n"
+                                        + "\n".join(
+                                            f"[{i}] {f.metric} — {f.period_label or '-'}: {number(f.value)} {f.unit or ''} (trang PDF {f.page})."
+                                            for i, f in enumerate(used_facts, 1)
+                                        )
+                                        + f"\nCông thức: {calc_res['formula']} = {dec_val.quantize(Decimal('0.01'))} {calc_res['unit']}"
+                                    )
+                                    if any(
+                                        f.quality != "verified" for f in used_facts
+                                    ):
+                                        warnings.append(
+                                            "Công thức có sử dụng dữ kiện chưa đối chiếu hết chuẩn kế toán (unverified/ocr_unverified); cần đối chiếu PDF gốc."
+                                        )
+                                    return AskResponse(
+                                        answer=ans_text,
+                                        evidence=calc_evidence,
+                                        mode="calculation",
+                                        warnings=warnings,
+                                        answer_status="answered",
+                                        reason_code="colab_planned_decimal_formula",
+                                        steps=[
+                                            f"Lập kế hoạch công thức bằng Colab QA LLM: {plan['expression']}.",
+                                            f"Xác thực AST & tính toán bằng Decimal cục bộ: {calc_res['formula']}.",
+                                            "Gắn trích dẫn [1]..[n] trực tiếp tới từng dữ kiện nguồn đã kiểm tra.",
+                                        ],
+                                    )
+                            elif plan.get("reason"):
+                                warnings.append(f"Colab formula planner: {plan['reason']}")
+                        except (colab_client.ColabGPUError, ValueError) as exc:
+                            warnings.append(
+                                f"Không thực thi được công thức từ Colab ({exc}); chuyển sang bằng chứng gốc."
+                            )
+
+            with self.lock:
+                chunk_has_rows = {
+                    c.id: bool(c.financial_rows) for c in self.retriever.chunks
+                }
+            formatted_blocks: list[str] = []
+            max_total_chars = 12000
+            per_chunk_budget = max(
+                450,
+                (max_total_chars - 64 * len(evidence)) // max(len(evidence), 1),
             )
+            for i, item in enumerate(evidence, 1):
+                is_prose = (
+                    not chunk_has_rows.get(item.chunk_id, False)
+                    and colab_client.is_explanatory_prose_evidence(item)
+                )
+                kind_tag = "[LOẠI: VĂN BẢN THUYẾT MINH]" if is_prose else "[LOẠI: BẢNG SỐ LIỆU]"
+                cap = min(1100 if is_prose else 700, per_chunk_budget if len(evidence) > 10 else (1100 if is_prose else 700))
+                focused = _focus_evidence_text(question, item.text, max_chars=cap)
+                formatted_blocks.append(f"[{i}] Trang {item.page}: {kind_tag}\n{focused}")
+            evidence_text = "\n\n".join(formatted_blocks)
+            if len(evidence_text) > max_total_chars:
+                evidence_text = _truncate_clean_boundary(evidence_text, max_total_chars)
             try:
                 synth_answer, model_name, elapsed = colab_client.synthesize(
                     self.settings, question, evidence_text

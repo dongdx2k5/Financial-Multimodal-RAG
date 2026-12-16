@@ -1,4 +1,5 @@
 import json
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +9,8 @@ from .financial_tables import fold
 from .graph import KnowledgeGraph
 from .models import Chunk, Evidence
 from .storage import atomic_json
+
+logger = logging.getLogger(__name__)
 
 _BILINGUAL_TERMS = {
     "tong tai san": "total assets total resources",
@@ -108,6 +111,63 @@ class HybridRetriever:
             atomic_json(self.chunks_path, [chunk.model_dump() for chunk in self.chunks])
         self._fit()
 
+    def _build_evidence(self, chunk: Chunk, score: float) -> Evidence:
+        return Evidence(
+            chunk_id=chunk.id,
+            source=chunk.source,
+            page=chunk.page,
+            text=chunk.text,
+            score=float(score),
+            graph_facts=self.graph.facts_for_chunk(chunk.id),
+            document_id=chunk.document_id,
+            source_url=f"/documents/{chunk.document_id}/file#page={chunk.page}",
+            bbox=chunk.bbox,
+            extraction_method=chunk.extraction_method,
+        )
+
+    def expand_with_graph_context(
+        self,
+        primary: list[Evidence],
+        document_id: str | None = None,
+        *,
+        max_extra: int = 2,
+    ) -> list[Evidence]:
+        """Append 1-hop graph-linked note/table chunks with lower score than primary hits."""
+        if not primary or max_extra <= 0 or not hasattr(self.graph, "linked_context_chunk_ids"):
+            return list(primary)
+        primary_ids = [ev.chunk_id for ev in primary]
+        seen = set(primary_ids)
+        linked_ids = self.graph.linked_context_chunk_ids(
+            primary_ids, document_id=document_id, limit=max(max_extra * 2, max_extra)
+        )
+        if not linked_ids:
+            return list(primary)
+        chunk_by_id = {chunk.id: chunk for chunk in self.chunks}
+        min_score = min(ev.score for ev in primary)
+        out = list(primary)
+        added = 0
+        for cid in linked_ids:
+            if cid in seen:
+                continue
+            chunk = chunk_by_id.get(cid)
+            if chunk is None:
+                continue
+            if document_id and chunk.document_id != document_id:
+                continue
+            compact = fold(chunk.text).replace(" ", "")
+            if "noidungtrang" in compact and "thuyetminh" in compact:
+                continue
+            extra_score = min(
+                min_score * (0.5 ** (added + 1)),
+                min_score - 0.01 * (added + 1),
+            )
+            out.append(self._build_evidence(chunk, extra_score))
+            seen.add(cid)
+            added += 1
+            if added >= max_extra:
+                break
+        return out
+
     def search(
         self,
         query: str,
@@ -117,6 +177,9 @@ class HybridRetriever:
         enable_dense: bool = True,
         enable_graph: bool = True,
         dense_query_vector: list[float] | None = None,
+        enable_rerank: bool = True,
+        enable_graph_expand: bool | None = None,
+        rerank_warnings: list[str] | None = None,
     ) -> list[Evidence]:
         if not self.chunks or self.vectorizer is None or self.matrix is None:
             return []
@@ -239,20 +302,50 @@ class HybridRetriever:
             compact = fold(chunk.text).replace(" ", "")
             if "noidungtrang" in compact and "thuyetminh" in compact:
                 scores[i] = 0  # A table of contents is not evidence of financial performance.
-        indices = np.argsort(scores)[::-1][:top_k]
-        return [
-            Evidence(
-                chunk_id=self.chunks[index].id,
-                source=self.chunks[index].source,
-                page=self.chunks[index].page,
-                text=self.chunks[index].text,
-                score=float(scores[index]),
-                graph_facts=self.graph.facts_for_chunk(self.chunks[index].id),
-                document_id=self.chunks[index].document_id,
-                source_url=f"/documents/{self.chunks[index].document_id}/file#page={self.chunks[index].page}",
-                bbox=self.chunks[index].bbox,
-                extraction_method=self.chunks[index].extraction_method,
+        rerank_active = bool(
+            enable_rerank
+            and self.colab_settings is not None
+            and getattr(self.colab_settings, "colab_rerank_enabled", False)
+            and getattr(self.colab_settings, "colab_gpu_url", None)
+        )
+        cand_limit = top_k
+        if rerank_active:
+            cand_limit = max(
+                top_k, int(getattr(self.colab_settings, "colab_rerank_candidates", 20) or 20)
             )
-            for index in indices
-            if scores[index] > 0
-        ]
+        indices = [int(index) for index in np.argsort(scores)[::-1][:cand_limit] if scores[index] > 0]
+        evidence: list[Evidence] = []
+        if rerank_active and indices:
+            from .colab_client import ColabGPUError, rerank_passages
+
+            passages = [self.chunks[index].text for index in indices]
+            try:
+                ranked = rerank_passages(self.colab_settings, query, passages, top_n=top_k)
+            except ColabGPUError as exc:
+                logger.warning("Colab reranker failed; falling back to hybrid ranking: %s", exc)
+                if rerank_warnings is not None:
+                    rerank_warnings.append(
+                        "Reranker trên Colab tạm lỗi hoặc bận; đã dùng xếp hạng hybrid cục bộ."
+                    )
+                ranked = []
+            if ranked:
+                evidence = [
+                    self._build_evidence(self.chunks[indices[pos]], rscore)
+                    for pos, rscore in ranked[:top_k]
+                ]
+        if not evidence:
+            evidence = [
+                self._build_evidence(self.chunks[index], float(scores[index]))
+                for index in indices[:top_k]
+            ]
+        default_expand = (
+            getattr(self.colab_settings, "graph_expand_context", True)
+            if self.colab_settings is not None
+            else True
+        )
+        should_expand = enable_graph and (
+            default_expand if enable_graph_expand is None else enable_graph_expand
+        )
+        if should_expand and evidence:
+            evidence = self.expand_with_graph_context(evidence, document_id=document_id, max_extra=2)
+        return evidence

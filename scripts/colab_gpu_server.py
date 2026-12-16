@@ -31,20 +31,27 @@ app = FastAPI(title="Colab GPU Worker — Multimodal RAG Financial", version="0.
 
 API_TOKEN = os.environ.get("COLAB_API_TOKEN", "").strip()
 VLM_MODEL_ID = os.environ.get("COLAB_VLM_MODEL", "Qwen/Qwen2.5-VL-3B-Instruct")
+QA_LLM_MODEL_ID = os.environ.get("COLAB_QA_LLM_MODEL", "Qwen/Qwen2.5-7B-Instruct").strip()
 PADDLE_VL_MODEL_ID = os.environ.get("COLAB_PADDLE_VL_MODEL", "PaddlePaddle/PaddleOCR-VL-1.8")
 EMBED_MODEL_ID = os.environ.get("COLAB_EMBED_MODEL", "BAAI/bge-m3")
+RERANK_MODEL_ID = os.environ.get("COLAB_RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
 TABLE_ENGINE = os.environ.get("COLAB_TABLE_ENGINE", "paddleocr_vl").strip().lower() or "paddleocr_vl"
 PADDLE_VL_MAX_PIXELS = max(65536, int(os.environ.get("COLAB_PADDLE_VL_MAX_PIXELS", "1003520")))
 PADDLE_VL_MAX_SIDE = max(512, int(os.environ.get("COLAB_PADDLE_VL_MAX_SIDE", "1600")))
 OFFLOAD_IDLE_MODELS = os.environ.get("COLAB_OFFLOAD_IDLE_MODELS", "true").lower() in {"1", "true", "yes"}
 USE_4BIT = os.environ.get("COLAB_4BIT", "true").lower() in {"1", "true", "yes"}
+QA_4BIT = os.environ.get("COLAB_QA_4BIT", "true").lower() in {"1", "true", "yes"}
 
 _STATE: dict[str, Any] = {
+    "qa_llm": None,
+    "qa_tokenizer": None,
+    "qa_llm_id": None,
     "vlm": None,
     "processor": None,
     "paddle_vl": None,
     "paddle_processor": None,
     "embedder": None,
+    "reranker": None,
     "ocr": None,
     "doclayout": None,
     "slanet": None,
@@ -91,6 +98,12 @@ class EmbedRequest(BaseModel):
     texts: list[str]
 
 
+class RerankRequest(BaseModel):
+    query: str
+    passages: list[str]
+    top_n: int | None = None
+
+
 class ImageRequest(BaseModel):
     image_base64: str
     dpi: int = 200
@@ -108,6 +121,23 @@ class TableVerifyRowsRequest(BaseModel):
     image_base64: str
     rows: list[TargetRowSpec]
     statement: str | None = None
+
+
+class FormulaFactCandidate(BaseModel):
+    var: str
+    fact_id: str
+    metric: str
+    metric_code: str | None = None
+    statement: str | None = None
+    period_label: str | None = None
+    unit: str | None = None
+    scope: str = "unknown"
+    quality: str = "unverified"
+
+
+class PlanFormulaRequest(BaseModel):
+    question: str
+    facts: list[FormulaFactCandidate]
 
 
 def _gpu_info() -> dict[str, Any]:
@@ -145,6 +175,9 @@ def _release_state_model(slot: str) -> None:
     _STATE[slot] = None
     if slot == "vlm":
         _STATE["processor"] = None
+    elif slot == "qa_llm":
+        _STATE["qa_tokenizer"] = None
+        _STATE["qa_llm_id"] = None
     elif slot == "paddle_vl":
         _STATE["paddle_processor"] = None
     del model_obj
@@ -164,7 +197,7 @@ def _ensure_vram_budget(min_free_gb: float = 3.5, *, keep: set[str] | None = Non
         return []
     keep_set = keep or set()
     evicted: list[str] = []
-    for slot in ("vlm", "paddle_vl", "embedder", "doclayout", "vietocr"):
+    for slot in ("qa_llm", "vlm", "paddle_vl", "doclayout", "vietocr", "reranker", "embedder"):
         if slot in keep_set or _STATE.get(slot) is None:
             continue
         _release_state_model(slot)
@@ -183,7 +216,7 @@ def _get_vlm():
     import torch
     from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
 
-    _ensure_vram_budget(min_free_gb=4.0, keep={"vlm"})
+    _ensure_vram_budget(min_free_gb=5.0, keep={"vlm"})
     kwargs: dict[str, Any] = {"device_map": "auto", "torch_dtype": torch.float16}
     if USE_4BIT:
         from transformers import BitsAndBytesConfig
@@ -201,13 +234,114 @@ def _get_vlm():
     return model, processor
 
 
+def _active_qa_model_id() -> str:
+    raw = os.environ.get("COLAB_QA_LLM_MODEL")
+    return raw.strip() if raw is not None else QA_LLM_MODEL_ID
+
+
+def _get_qa_llm():
+    qa_model_id = _active_qa_model_id()
+    if not qa_model_id:
+        return None, None, ""
+    if (
+        _STATE["qa_llm"] is not None
+        and _STATE["qa_tokenizer"] is not None
+        and _STATE.get("qa_llm_id") in (None, qa_model_id)
+    ):
+        return _STATE["qa_llm"], _STATE["qa_tokenizer"], qa_model_id
+    if _STATE["qa_llm"] is not None and _STATE.get("qa_llm_id") != qa_model_id:
+        _release_state_model("qa_llm")
+        _release_cuda_cache()
+
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    _ensure_vram_budget(min_free_gb=9.0, keep={"qa_llm"})
+    use_cuda = bool(_gpu_info().get("available"))
+    use_4bit = os.environ.get("COLAB_QA_4BIT", "true" if QA_4BIT else "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    kwargs: dict[str, Any] = {
+        "torch_dtype": torch.float16 if use_cuda else torch.float32,
+    }
+    if use_cuda:
+        kwargs["device_map"] = "auto"
+        if use_4bit:
+            from transformers import BitsAndBytesConfig
+
+            kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=torch.float16,
+            )
+    tokenizer = AutoTokenizer.from_pretrained(qa_model_id)
+    model = AutoModelForCausalLM.from_pretrained(qa_model_id, **kwargs)
+    if hasattr(model, "eval"):
+        model.eval()
+    _STATE["qa_llm"] = model
+    _STATE["qa_tokenizer"] = tokenizer
+    _STATE["qa_llm_id"] = qa_model_id
+    return model, tokenizer, qa_model_id
+
+
+def _run_qa_llm(messages: list[dict[str, Any]], *, max_new_tokens: int = 450) -> tuple[str, str]:
+    qa_model_id = _active_qa_model_id()
+    if not qa_model_id:
+        return _run_vlm(messages, max_new_tokens=max_new_tokens), VLM_MODEL_ID
+    import torch
+
+    _ensure_vram_budget(min_free_gb=2.5, keep={"qa_llm"})
+    model, tokenizer, model_id = _get_qa_llm()
+    assert model is not None and tokenizer is not None
+    try:
+        text = tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+    except TypeError:
+        text = tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+    inputs = tokenizer([text], return_tensors="pt")
+    target_device = getattr(model, "device", None)
+    if target_device is not None and hasattr(inputs, "to"):
+        inputs = inputs.to(target_device)
+    try:
+        try:
+            with torch.inference_mode():
+                generated = model.generate(
+                    **inputs, max_new_tokens=max_new_tokens, do_sample=False
+                )
+        except RuntimeError as exc:
+            if "out of memory" not in str(exc).lower():
+                raise
+            _release_cuda_cache()
+            _ensure_vram_budget(min_free_gb=999.0, keep={"qa_llm"})
+            with torch.inference_mode():
+                generated = model.generate(
+                    **inputs, max_new_tokens=max_new_tokens, do_sample=False
+                )
+        trimmed = generated[0][inputs["input_ids"].shape[1] :]
+        return tokenizer.decode(trimmed, skip_special_tokens=True).strip(), model_id
+    finally:
+        del inputs
+        _release_cuda_cache()
+
+
 def _get_paddle_vl():
     if _STATE["paddle_vl"] is not None and _STATE["paddle_processor"] is not None:
         return _STATE["paddle_vl"], _STATE["paddle_processor"]
     import torch
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
-    _ensure_vram_budget(min_free_gb=4.0, keep={"paddle_vl", "doclayout", "vietocr"})
+    _ensure_vram_budget(min_free_gb=5.0, keep={"paddle_vl", "doclayout", "vietocr"})
     model_id = os.environ.get("COLAB_PADDLE_VL_MODEL", PADDLE_VL_MODEL_ID).strip() or PADDLE_VL_MODEL_ID
     use_cuda = bool(_gpu_info().get("available"))
     dtype = torch.float16 if use_cuda else torch.float32
@@ -258,6 +392,74 @@ def _get_embedder():
         except (RuntimeError, TypeError, AttributeError):
             pass
     _STATE["embedder"] = model
+    return model
+
+
+class _TransformersReranker:
+    def __init__(self, tokenizer, model, device: str):
+        self.tokenizer = tokenizer
+        self.model = model
+        self.device = device
+
+    def predict(self, pairs: list[tuple[str, str]], batch_size: int = 16) -> list[float]:
+        import torch
+
+        scores: list[float] = []
+        for start in range(0, len(pairs), batch_size):
+            batch = pairs[start : start + batch_size]
+            inputs = self.tokenizer(
+                batch,
+                padding=True,
+                truncation=True,
+                max_length=512,
+                return_tensors="pt",
+            )
+            if hasattr(inputs, "to"):
+                inputs = inputs.to(self.device)
+            with torch.inference_mode():
+                logits = self.model(**inputs).logits
+            flat = logits.view(-1) if logits.ndim == 1 or logits.shape[-1] == 1 else logits[:, 0]
+            scores.extend(float(x) for x in flat.float().cpu().tolist())
+        return scores
+
+
+def _get_reranker():
+    if _STATE["reranker"] is not None:
+        return _STATE["reranker"]
+
+    model_id = os.environ.get("COLAB_RERANK_MODEL", RERANK_MODEL_ID)
+    _ensure_vram_budget(min_free_gb=2.5, keep={"reranker"})
+    device = "cuda" if _gpu_info().get("available") else "cpu"
+    try:
+        from sentence_transformers import CrossEncoder
+
+        kwargs: dict[str, Any] = {"device": device}
+        if device == "cuda":
+            import torch
+
+            kwargs["model_kwargs"] = {"torch_dtype": torch.float16}
+        try:
+            model = CrossEncoder(model_id, **kwargs)
+        except TypeError:
+            model = CrossEncoder(model_id, device=device)
+        if device == "cuda" and hasattr(model, "model") and hasattr(model.model, "half"):
+            try:
+                model.model = model.model.half()
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+    except ImportError:
+        import torch
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        dtype = torch.float16 if device == "cuda" else torch.float32
+        seq_model = AutoModelForSequenceClassification.from_pretrained(model_id, torch_dtype=dtype)
+        if device == "cuda" and hasattr(seq_model, "to"):
+            seq_model = seq_model.to("cuda")
+        if hasattr(seq_model, "eval"):
+            seq_model.eval()
+        model = _TransformersReranker(tokenizer, seq_model, device)
+    _STATE["reranker"] = model
     return model
 
 
@@ -621,13 +823,17 @@ def health() -> dict[str, Any]:
         "gpu": gpu,
         "table_engine": active_table_engine,
         "models": {
+            "qa_llm": _active_qa_model_id() or VLM_MODEL_ID,
             "vlm": VLM_MODEL_ID,
             "paddle_vl": active_paddle_vl,
             "embed": EMBED_MODEL_ID,
+            "reranker": os.environ.get("COLAB_RERANK_MODEL", RERANK_MODEL_ID),
             "table_engine": active_table_engine,
+            "qa_llm_loaded": _STATE["qa_llm"] is not None,
             "vlm_loaded": _STATE["vlm"] is not None,
             "paddle_vl_loaded": _STATE["paddle_vl"] is not None,
             "embedder_loaded": _STATE["embedder"] is not None,
+            "reranker_loaded": _STATE["reranker"] is not None,
             "doclayout_loaded": _STATE["doclayout"] is not None,
             "slanet_loaded": _STATE["slanet"] is not None,
             "vietocr_loaded": _STATE["vietocr"] is not None,
@@ -687,7 +893,10 @@ def synthesize(req: SynthesizeRequest) -> dict[str, Any]:
                 "KHÔNG dùng [Trang 7] hay bỏ sót mã [1]; ví dụ đúng: "
                 "'Tổng tài sản (Total Resources) là 522.213.704.761 VND [1].' "
                 "Không tự tính toán số liệu mới. "
-                "Nếu nguồn không giải thích nguyên nhân thì phải nói rõ chưa đủ bằng chứng kèm mã [1]."
+                "Với câu hỏi 'tại sao / nguyên nhân': chỉ được nêu nguyên nhân nếu đoạn [LOẠI: VĂN BẢN THUYẾT MINH] "
+                "ghi rõ nguyên nhân và bắt buộc gắn mã trích dẫn [i] trỏ đúng đoạn đó ở mỗi dòng; "
+                "nếu chỉ thấy số liệu tăng/giảm trên [LOẠI: BẢNG SỐ LIỆU] mà không có lời giải thích thì phải trả lời rõ là "
+                "'chưa đủ bằng chứng giải thích nguyên nhân' kèm mã [1]."
             ),
         },
         {
@@ -696,11 +905,11 @@ def synthesize(req: SynthesizeRequest) -> dict[str, Any]:
         },
     ]
     with _GPU_LOCK:
-        answer = _run_vlm(messages, max_new_tokens=450)
+        answer, used_model = _run_qa_llm(messages, max_new_tokens=450)
     answer = _normalize_synthesis_citations(answer, req.evidence)
     return {
         "answer": answer,
-        "model": VLM_MODEL_ID,
+        "model": used_model,
         "elapsed_seconds": round(time.perf_counter() - started, 3),
     }
 
@@ -726,7 +935,7 @@ def parse_intent(req: IntentRequest) -> dict[str, Any]:
         },
     ]
     with _GPU_LOCK:
-        raw = _run_vlm(messages, max_new_tokens=200)
+        raw, _ = _run_qa_llm(messages, max_new_tokens=200)
     match = re.search(r"\{.*\}", raw, re.DOTALL)
     if not match:
         return {"statement": None, "metric_code": None, "periods": [], "operation": "lookup"}
@@ -735,6 +944,62 @@ def parse_intent(req: IntentRequest) -> dict[str, Any]:
         return parsed if isinstance(parsed, dict) else {}
     except json.JSONDecodeError:
         return {"statement": None, "metric_code": None, "periods": [], "operation": "lookup"}
+
+
+@app.post("/v1/qa/plan_formula", dependencies=[Depends(verify_auth)])
+def plan_formula(req: PlanFormulaRequest) -> dict[str, Any]:
+    fact_lines = "\n".join(
+        f"- {f.var}: metric={f.metric!r}, code={f.metric_code or '-'}, stmt={f.statement or '-'}, "
+        f"period={f.period_label or '-'}, unit={f.unit or '-'}, scope={f.scope}, quality={f.quality}"
+        for f in req.facts
+    )
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Bạn là bộ lập kế hoạch công thức tài chính an toàn (KHÔNG tự tính số). "
+                "Dựa vào danh sách biến dữ kiện f0, f1... được cung cấp, hãy trả về JSON DUY NHẤT theo mẫu:\n"
+                '{"supported": bool, "expression": str|null, "used_vars": [str], '
+                '"result_unit": str, "label": str, "reason": str|null}.\n'
+                "Quy tắc BẮT BUỘC:\n"
+                "1) expression CHỈ được dùng tên biến trong danh sách (f0, f1...), hằng số thực/nguyên, "
+                "toán tử +, -, *, /, ngoặc () và hàm avg(a, b) hoặc abs(x).\n"
+                "2) KHÔNG trộn dữ kiện khác scope (separate vs consolidated) và KHÔNG chọn fact có quality='needs_review'.\n"
+                "3) Nếu thiếu biến cần thiết hoặc câu hỏi mơ hồ, trả supported=false, expression=null và giải thích trong reason."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Danh sách dữ kiện ứng viên:\n{fact_lines}\n\nCâu hỏi: {req.question}",
+        },
+    ]
+    with _GPU_LOCK:
+        raw, _ = _run_qa_llm(messages, max_new_tokens=260)
+    fallback = {
+        "supported": False,
+        "expression": None,
+        "used_vars": [],
+        "result_unit": "%",
+        "label": "",
+        "reason": "Không phân tích được công thức JSON hợp lệ từ mô hình.",
+    }
+    match = re.search(r"\{.*\}", raw, re.DOTALL)
+    if not match:
+        return fallback
+    try:
+        parsed = json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return fallback
+    if not isinstance(parsed, dict):
+        return fallback
+    return {
+        "supported": bool(parsed.get("supported", False)),
+        "expression": parsed.get("expression") if isinstance(parsed.get("expression"), str) else None,
+        "used_vars": [str(v) for v in (parsed.get("used_vars") or []) if isinstance(v, str)],
+        "result_unit": str(parsed.get("result_unit") or "%"),
+        "label": str(parsed.get("label") or ""),
+        "reason": parsed.get("reason") if isinstance(parsed.get("reason"), str) else None,
+    }
 
 
 @app.post("/v1/chart/parse", dependencies=[Depends(verify_auth)])
@@ -813,6 +1078,31 @@ def embed(req: EmbedRequest) -> dict[str, Any]:
     return {"embeddings": vectors, "model": EMBED_MODEL_ID}
 
 
+@app.post("/v1/rerank", dependencies=[Depends(verify_auth)])
+def rerank(req: RerankRequest) -> dict[str, Any]:
+    active_model = os.environ.get("COLAB_RERANK_MODEL", RERANK_MODEL_ID)
+    if not req.passages:
+        return {"scores": [], "ranked_indices": [], "model": active_model}
+    with _GPU_LOCK:
+        try:
+            model = _get_reranker()
+            pairs = [(req.query, passage) for passage in req.passages]
+            try:
+                raw_scores = model.predict(pairs, batch_size=16)
+            except TypeError:
+                raw_scores = model.predict(pairs)
+            raw_list = raw_scores.tolist() if hasattr(raw_scores, "tolist") else list(raw_scores)
+            scores = [float(s) for s in raw_list]
+            if len(scores) != len(req.passages):
+                raise RuntimeError("Reranker returned mismatched score count")
+            ranked = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
+            if req.top_n is not None and req.top_n >= 0:
+                ranked = ranked[: req.top_n]
+        finally:
+            _release_cuda_cache()
+    return {"scores": scores, "ranked_indices": ranked, "model": active_model}
+
+
 @app.post("/v1/ocr", dependencies=[Depends(verify_auth)])
 def remote_ocr(req: ImageRequest) -> dict[str, Any]:
     from PIL import Image
@@ -889,7 +1179,7 @@ def _clean_paddle_vl_output(raw: str) -> str:
 def _run_paddle_vl_table(image) -> str:
     import torch
 
-    _ensure_vram_budget(min_free_gb=3.5, keep={"paddle_vl", "doclayout", "vietocr"})
+    _ensure_vram_budget(min_free_gb=5.0, keep={"paddle_vl", "doclayout", "vietocr"})
     resized = _resize_for_paddle_vl(image)
     model, processor = _get_paddle_vl()
     messages = [

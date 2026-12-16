@@ -571,6 +571,63 @@ class Neo4jKnowledgeGraph:
                 boosts[chunk_id] = boosts.get(chunk_id, 0.0) + 0.45 * match
         return boosts
 
+    def linked_context_chunk_ids(
+        self, chunk_ids: list[str], document_id: str | None = None, limit: int = 3
+    ) -> list[str]:
+        """Return 1-hop EXPLAINED_BY / SUPPORTED_BY sibling chunk IDs (note <-> table)."""
+        seed_order = [cid for cid in chunk_ids if cid]
+        if not seed_order or limit <= 0:
+            return []
+        rank = {cid: idx for idx, cid in enumerate(seed_order)}
+
+        def _tx(tx) -> list[dict[str, Any]]:
+            rows = tx.run(
+                """
+                MATCH (src:Chunk)<-[:SUPPORTED_BY]-(f:Fact)-[:EXPLAINED_BY]->(dst:Chunk)
+                WHERE src.id IN $chunk_ids
+                  AND ($doc_id IS NULL OR (f.document_id = $doc_id AND dst.document_id = $doc_id))
+                  AND NOT dst.id IN $chunk_ids
+                RETURN src.id AS src_id, dst.id AS dst_id, 0 AS direction
+                """,
+                chunk_ids=seed_order,
+                doc_id=document_id,
+            ).data()
+            rows.extend(
+                tx.run(
+                    """
+                    MATCH (src:Chunk)<-[:EXPLAINED_BY]-(f:Fact)-[:SUPPORTED_BY]->(dst:Chunk)
+                    WHERE src.id IN $chunk_ids
+                      AND ($doc_id IS NULL OR (f.document_id = $doc_id AND dst.document_id = $doc_id))
+                      AND NOT dst.id IN $chunk_ids
+                    RETURN src.id AS src_id, dst.id AS dst_id, 1 AS direction
+                    """,
+                    chunk_ids=seed_order,
+                    doc_id=document_id,
+                ).data()
+            )
+            return rows
+
+        candidates: list[tuple[int, int, str]] = []
+        for row in self._run_read(_tx):
+            src_id = row.get("src_id")
+            dst_id = row.get("dst_id")
+            if not src_id or not dst_id or dst_id in rank:
+                continue
+            candidates.append(
+                (rank.get(src_id, len(seed_order)), int(row.get("direction", 0)), dst_id)
+            )
+        candidates.sort()
+        seen: set[str] = set()
+        result: list[str] = []
+        for _, _, dst_id in candidates:
+            if dst_id in seen:
+                continue
+            seen.add(dst_id)
+            result.append(dst_id)
+            if len(result) >= limit:
+                break
+        return result
+
     def export_document(self, document_id: str, limit: int = 250) -> dict[str, Any] | None:
         clamped = min(max(limit, 1), 1000)
 

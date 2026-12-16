@@ -29,6 +29,27 @@ class _FakeTx:
     def __init__(self, driver: _FakeDriver):
         self.driver = driver
 
+    def _linked_chunk_rows(
+        self, params: dict[str, Any], in_rel: str, out_rel: str, direction: int
+    ) -> list[dict[str, Any]]:
+        seeds = set(params.get("chunk_ids") or [])
+        doc_id = params.get("doc_id")
+        rows: list[dict[str, Any]] = []
+        for f_id, src_id, rel_in in self.driver.edges:
+            if rel_in != in_rel or src_id not in seeds:
+                continue
+            f_props = self.driver.nodes.get(f_id, {})
+            if doc_id is not None and f_props.get("document_id") != doc_id:
+                continue
+            for out_f, dst_id, rel_out in self.driver.edges:
+                if out_f != f_id or rel_out != out_rel or dst_id in seeds:
+                    continue
+                d_props = self.driver.nodes.get(dst_id, {})
+                if doc_id is not None and d_props.get("document_id") != doc_id:
+                    continue
+                rows.append({"src_id": src_id, "dst_id": dst_id, "direction": direction})
+        return rows
+
     def run(self, query: str, **params: Any) -> _FakeResult:
         q = " ".join(query.split())
         self.driver.queries.append((q, params))
@@ -269,6 +290,12 @@ class _FakeTx:
                     if src == f_id and rel2 == "EXPLAINED_BY":
                         rows.append({"metric_name": m_props.get("name"), "chunk_id": c_id})
             return _FakeResult(rows)
+
+        if "MATCH (src:Chunk)<-[:SUPPORTED_BY]-(f:Fact)-[:EXPLAINED_BY]->(dst:Chunk)" in q:
+            return _FakeResult(self._linked_chunk_rows(params, "SUPPORTED_BY", "EXPLAINED_BY", 0))
+
+        if "MATCH (src:Chunk)<-[:EXPLAINED_BY]-(f:Fact)-[:SUPPORTED_BY]->(dst:Chunk)" in q:
+            return _FakeResult(self._linked_chunk_rows(params, "EXPLAINED_BY", "SUPPORTED_BY", 1))
 
         if "MERGE (f)-[rel:EXPLAINED_BY]->(c)" in q:
             for link in params["links"]:
@@ -638,6 +665,15 @@ def test_neo4j_name_folded_index_and_token_prefilter_parity_with_networkx(tmp_pa
         nx_graph.note_boost_chunks({"hang", "ton", "kho"}, document_id=doc.id)
     )
     assert any("tokens" in params for query, params in fake.queries if "name_folded" in query)
+
+    # Verify linked_context_chunk_ids parity (bidirectional 1-hop EXPLAINED_BY <-> SUPPORTED_BY).
+    assert neo.linked_context_chunk_ids(["chk-inv"], document_id=doc.id) == (
+        nx_graph.linked_context_chunk_ids(["chk-inv"], document_id=doc.id)
+    ) == ["chk-note"]
+    assert neo.linked_context_chunk_ids(["chk-note"], document_id=doc.id) == (
+        nx_graph.linked_context_chunk_ids(["chk-note"], document_id=doc.id)
+    ) == ["chk-inv"]
+    assert neo.linked_context_chunk_ids(["chk-inv"], document_id="other-doc") == []
 
 
 @pytest.mark.skipif(

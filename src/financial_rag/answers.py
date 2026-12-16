@@ -2,8 +2,9 @@
 
 import re
 from decimal import Decimal
+from typing import Any
 
-from .calculator import calculate
+from .calculator import calculate, evaluate_formula
 from .extraction import parse_vietnamese_number
 from .financial_tables import (
     fold,
@@ -23,6 +24,7 @@ ALIASES = {
     "tong cong tai san": "tong tai san",
     "tong cong nguon von": "tong nguon von",
     "von csh": "von chu so huu",
+    "vcsh": "von chu so huu",
     "chi phi qldn": "chi phi quan ly doanh nghiep",
     "loi nhuan hdkd": "loi nhuan thuan tu hoat dong kinh doanh",
     "tien va tuong duong tien": "tien va cac khoan tuong duong tien",
@@ -97,6 +99,85 @@ RATIO_INTENTS = [
     ("no tren von chu so huu", "balance", "300", "400", "Hệ số nợ phải trả / VCSH"),
     ("kha nang thanh toan hien hanh", "balance", "100", "310", "Khả năng thanh toán hiện hành"),
     ("he so thanh toan hien hanh", "balance", "100", "310", "Khả năng thanh toán hiện hành"),
+    ("bien loi nhuan hoat dong", "income", "30", "10", "Biên lợi nhuận hoạt động"),
+    ("bien loi nhuan tu hoat dong kinh doanh", "income", "30", "10", "Biên lợi nhuận hoạt động"),
+    ("operating profit margin", "income", "30", "10", "Biên lợi nhuận hoạt động"),
+    ("operating margin", "income", "30", "10", "Biên lợi nhuận hoạt động"),
+    (
+        "ty trong chi phi ban hang tren doanh thu thuan",
+        "income",
+        "25",
+        "10",
+        "Tỷ trọng chi phí bán hàng / Doanh thu thuần",
+    ),
+    (
+        "ty trong chi phi ban hang",
+        "income",
+        "25",
+        "10",
+        "Tỷ trọng chi phí bán hàng / Doanh thu thuần",
+    ),
+    (
+        "chi phi ban hang tren doanh thu thuan",
+        "income",
+        "25",
+        "10",
+        "Tỷ trọng chi phí bán hàng / Doanh thu thuần",
+    ),
+    (
+        "ty trong chi phi quan ly doanh nghiep tren doanh thu thuan",
+        "income",
+        "26",
+        "10",
+        "Tỷ trọng chi phí quản lý doanh nghiệp / Doanh thu thuần",
+    ),
+    (
+        "ty trong chi phi quan ly doanh nghiep",
+        "income",
+        "26",
+        "10",
+        "Tỷ trọng chi phí quản lý doanh nghiệp / Doanh thu thuần",
+    ),
+    (
+        "chi phi quan ly doanh nghiep tren doanh thu thuan",
+        "income",
+        "26",
+        "10",
+        "Tỷ trọng chi phí quản lý doanh nghiệp / Doanh thu thuần",
+    ),
+    ("he so no tren tong tai san", "balance", "300", "280", "Hệ số nợ trên tổng tài sản"),
+    ("ty le no tren tong tai san", "balance", "300", "280", "Hệ số nợ trên tổng tài sản"),
+    ("no phai tra tren tong tai san", "balance", "300", "280", "Hệ số nợ trên tổng tài sản"),
+    ("no tren tong tai san", "balance", "300", "280", "Hệ số nợ trên tổng tài sản"),
+    (
+        "ty le von chu so huu tren tong nguon von",
+        "balance",
+        "400",
+        "440",
+        "Tỷ lệ VCSH trên tổng nguồn vốn",
+    ),
+    (
+        "he so von chu so huu tren tong nguon von",
+        "balance",
+        "400",
+        "440",
+        "Tỷ lệ VCSH trên tổng nguồn vốn",
+    ),
+    (
+        "von chu so huu tren tong nguon von",
+        "balance",
+        "400",
+        "440",
+        "Tỷ lệ VCSH trên tổng nguồn vốn",
+    ),
+]
+RETURN_RATIO_INTENTS = [
+    ("ty suat sinh loi tren tong tai san", "total_assets", "ROA (LNST / Tổng tài sản)"),
+    ("loi nhuan tren tong tai san", "total_assets", "ROA (LNST / Tổng tài sản)"),
+    ("roa", "total_assets", "ROA (LNST / Tổng tài sản)"),
+    ("ty suat sinh loi tren von chu so huu", "equity", "ROE (LNST / Vốn chủ sở hữu)"),
+    ("loi nhuan tren von chu so huu", "equity", "ROE (LNST / Vốn chủ sở hữu)"),
+    ("roe", "equity", "ROE (LNST / Vốn chủ sở hữu)"),
 ]
 
 
@@ -234,6 +315,15 @@ def factual_answer(service, question, document_id):
     q = expand_query(question)
     if not any(c.document_id == document_id and c.financial_rows for c in service.retriever.chunks):
         return None
+    return_matches = [item for item in RETURN_RATIO_INTENTS if re.search(r"\b" + re.escape(item[0]) + r"\b", q)]
+    return_matches = [
+        item
+        for item in return_matches
+        if not any(item[0] != other[0] and item[0] in other[0] for other in return_matches)
+    ]
+    return_spec = return_matches[0] if len(return_matches) == 1 else None
+    if len(return_matches) > 1:
+        return None
     ratio_matches = [item for item in RATIO_INTENTS if item[0] in q]
     ratio_matches = [
         item
@@ -248,9 +338,15 @@ def factual_answer(service, question, document_id):
         if not any(item[0] != other[0] and item[0] in other[0] for other in matches)
     ]
     ratio_spec = ratio_matches[0] if len(ratio_matches) == 1 else None
-    if len(ratio_matches) > 1:
+    if len(ratio_matches) > 1 or (return_spec and ratio_spec):
         return None
-    if ratio_spec:
+    if return_spec:
+        margin = False
+        matches = [m for m in matches if m[0] not in return_spec[0]]
+        if matches:
+            return None
+    elif ratio_spec:
+        margin = False
         # Remove component phrases subsumed by the ratio name (e.g. "von chu so huu").
         matches = [m for m in matches if m[0] not in ratio_spec[0]]
         if matches:
@@ -260,14 +356,226 @@ def factual_answer(service, question, document_id):
     if any(term in q for term in _QUALITATIVE_TERMS):
         return None
     report = service.graph.get_report(document_id) or {}
-    ratio_phrases = (ratio_spec[0],) if ratio_spec else ()
+    if return_spec:
+        ratio_phrases = (return_spec[0],)
+    elif ratio_spec:
+        ratio_phrases = (ratio_spec[0],)
+    else:
+        ratio_phrases = ()
     if not supported_wording(q, matches, report.get("ticker"), ratio_phrases=ratio_phrases):
         return None
+    if return_spec:
+        return _resolve_return_ratio(service, document_id, q, return_spec)
     if len(requested) > 1:
         if margin or ratio_spec:
             return None
         return _resolve_multi_factual(service, document_id, q, matches)
     return _resolve_single_factual(service, document_id, q, matches, ratio_spec, margin)
+
+
+def _select_total_assets_facts(all_facts, doc_std: str | None) -> list:
+    target_code = "270" if doc_std == "tt200" else "280"
+    facts = [f for f in all_facts if (f.statement, f.metric_code) == ("balance", target_code)]
+    if not facts:
+        facts = [
+            f
+            for f in all_facts
+            if f.statement == "balance"
+            and (
+                f.metric_code == "440"
+                or (
+                    doc_std != "tt99"
+                    and f.metric_code == "270"
+                    and any(tok in fold(f.metric) for tok in ("tong", "total"))
+                )
+            )
+        ]
+    return facts
+
+
+def _resolve_return_ratio(service, document_id: str, q: str, return_spec: tuple[str, str, str]) -> AskResponse:
+    _, denom_key, display_label = return_spec
+    if "hop nhat" in q and "rieng" in q:
+        return clarification("Hãy chọn một phạm vi: báo cáo riêng hoặc hợp nhất.", "multiple_scopes")
+    if any(term in q for term in ["tang", "giam", "chenh lech", "so voi", "so sanh"]):
+        return clarification(
+            "Hiện chỉ tính tỷ số tài chính của một kỳ; chưa tính thay đổi tỷ số giữa hai kỳ.",
+            "margin_comparison_unsupported",
+        )
+    all_facts = service.graph.get_facts(document_id)
+    report = service.graph.get_report(document_id) or {}
+    doc_std = report.get("accounting_standard")
+    if doc_std not in {"tt99", "tt200"}:
+        doc_std = infer_standard_from_facts(all_facts)
+
+    num_facts = [f for f in all_facts if (f.statement, f.metric_code) == ("income", "60")]
+    if not num_facts:
+        return AskResponse(
+            answer="Thiếu lợi nhuận sau thuế (mã 60) để tính chỉ số sinh lời.",
+            evidence=[],
+            mode="evidence",
+            reason_code="missing_numerator",
+        )
+    if ("hop nhat" in q and num_facts[0].scope != "consolidated") or (
+        "rieng" in q and num_facts[0].scope != "separate"
+    ):
+        return AskResponse(
+            answer=f"Phạm vi câu hỏi không khớp báo cáo đã chọn. Đây là báo cáo {num_facts[0].scope}.",
+            evidence=[],
+            mode="evidence",
+        )
+    years = re.findall(r"\b20\d{2}\b", q)
+    if len(set(years)) > 1:
+        return clarification("Hãy chọn một năm cụ thể để tính ROA/ROE.", "multiple_periods")
+    if re.search(r"quy\s*(iv|iii|ii|i|[1-4])\b", q):
+        return clarification("Hiện chỉ tính ROA/ROE trên số liệu năm tài chính đầy đủ.", "quarter_required")
+    yearly_nums = [f for f in num_facts if f.period_kind == "year"]
+    if not yearly_nums:
+        return clarification(
+            "Báo cáo chỉ có số phát sinh theo quý; không tự quy đổi sang ROA/ROE cả năm.",
+            "quarter_required",
+        )
+    if years:
+        yearly_nums = [f for f in yearly_nums if str(f.period) == years[0]]
+        if not yearly_nums:
+            return AskResponse(
+                answer="Không tìm thấy lợi nhuận sau thuế cả năm cho kỳ được yêu cầu.",
+                evidence=[],
+                mode="evidence",
+            )
+    if len({f.period_label for f in yearly_nums}) < len(yearly_nums):
+        return AskResponse(
+            answer="Có nhiều số liệu lợi nhuận sau thuế trùng kỳ; cần đối chiếu trước khi tính.",
+            evidence=[],
+            mode="evidence",
+        )
+    yearly_nums.sort(key=lambda f: f.period_label or "", reverse=True)
+    num_fact = yearly_nums[0]
+    target_year = num_fact.period
+    if target_year is None:
+        return AskResponse(
+            answer="Dữ kiện lợi nhuận sau thuế thiếu năm tài chính.",
+            evidence=[],
+            mode="evidence",
+            reason_code="incomplete_metadata",
+        )
+
+    if denom_key == "total_assets":
+        denom_pool = _select_total_assets_facts(all_facts, doc_std)
+    else:
+        denom_pool = [f for f in all_facts if (f.statement, f.metric_code) == ("balance", "400")]
+    denom_pool = [f for f in denom_pool if f.scope == num_fact.scope]
+    end_candidates = [f for f in denom_pool if f.period_label == f"{target_year}-12-31"]
+    if not end_candidates:
+        end_candidates = [
+            f
+            for f in denom_pool
+            if f.period == target_year and not (f.period_label or "").endswith("-01-01")
+        ]
+    if len(end_candidates) != 1:
+        return AskResponse(
+            answer=f"Thiếu hoặc trùng số dư cuối kỳ {target_year} để tính {display_label}.",
+            evidence=[],
+            mode="evidence",
+            reason_code="missing_denominator",
+        )
+    end_fact = end_candidates[0]
+    jan_starts = [f for f in denom_pool if f.period_label == f"{target_year}-01-01"]
+    prev_ends = [f for f in denom_pool if f.period_label == f"{target_year - 1}-12-31"]
+    start_candidates = jan_starts or prev_ends
+    start_fact = start_candidates[0] if len(start_candidates) == 1 else None
+
+    chosen = [num_fact, end_fact] + ([start_fact] if start_fact else [])
+    evidence = []
+    for fact in chosen:
+        chunk = next((c for c in service.retriever.chunks if c.id == fact.chunk_id), None)
+        if (
+            chunk is None
+            or chunk.document_id != document_id
+            or chunk.page != fact.page
+            or chunk.source != fact.source
+        ):
+            return AskResponse(
+                answer="Không đối chiếu được dữ kiện với chunk nguồn. Cần nạp lại báo cáo.",
+                evidence=[],
+                mode="evidence",
+                reason_code="invalid_provenance",
+            )
+        evidence.append(
+            Evidence(
+                chunk_id=chunk.id,
+                source=chunk.source,
+                page=chunk.page,
+                text=chunk.text,
+                score=1,
+                graph_facts=[fact],
+                document_id=document_id,
+                source_url=f"/documents/{document_id}/file#page={chunk.page}",
+                bbox=fact.bbox or chunk.bbox,
+                extraction_method=fact.extraction_method,
+            )
+        )
+        if not matches_numeric_source(fact, chunk):
+            return AskResponse(
+                answer="Giá trị không khớp chuỗi số trong bằng chứng đã lưu. Cần đối chiếu trước khi trả lời.",
+                evidence=evidence,
+                mode="evidence",
+                reason_code="source_value_mismatch",
+            )
+
+    warnings = ["Kiểm tra khớp công thức không thay thế xác minh trang gốc."]
+    if any(f.quality == "needs_review" for f in chosen):
+        return AskResponse(
+            answer="Số liệu không khớp kiểm tra kế toán. Cần đối chiếu nguồn trước khi kết luận.",
+            evidence=evidence,
+            mode="evidence",
+            warnings=warnings,
+        )
+    try:
+        if start_fact is not None:
+            result = evaluate_formula(
+                "f0 / avg(f1, f2) * 100",
+                {"f0": num_fact, "f1": end_fact, "f2": start_fact},
+                result_unit="%",
+            )
+            basis_step = (
+                f"Dùng bình quân {end_fact.metric.lower()} giữa cuối kỳ ({end_fact.period_label}) "
+                f"và đầu kỳ ({start_fact.period_label}) bằng Decimal: f0 / avg(f1, f2) * 100."
+            )
+        else:
+            result = evaluate_formula(
+                "f0 / f1 * 100",
+                {"f0": num_fact, "f1": end_fact},
+                result_unit="%",
+            )
+            basis_step = (
+                f"Chỉ có 1 kỳ số dư ({end_fact.period_label}); tính {display_label} "
+                f"theo số dư cuối kỳ thay cho bình quân đầu/cuối kỳ."
+            )
+            warnings.append(basis_step)
+    except ValueError as exc:
+        return AskResponse(answer=str(exc), evidence=evidence, mode="evidence", warnings=warnings)
+
+    value = Decimal(result["value"])
+    scope = "riêng" if num_fact.scope == "separate" else num_fact.scope
+    refs = " ".join(f"[{i}]" for i in range(1, len(chosen) + 1))
+    text = f"{display_label}: {decimal_vi(value)} %. Báo cáo {scope} {refs}.\n" + "\n".join(
+        f"[{i}] {f.metric} — {f.period_label}: {number(f.value)} {f.unit} (trang PDF {f.page})."
+        for i, f in enumerate(chosen, 1)
+    ) + f"\nCông thức: {result['formula']} = {value.quantize(Decimal('0.01'))} %"
+    return AskResponse(
+        answer=text,
+        evidence=evidence,
+        mode="calculation",
+        warnings=warnings,
+        answer_status="answered",
+        reason_code="supported_calculation",
+        steps=[
+            f"Giới hạn dữ kiện trong báo cáo: {document_id}",
+            basis_step,
+            "Thực thi phép tính bằng Decimal cục bộ qua calculator.evaluate_formula.",
+        ],
+    )
 
 
 def _resolve_single_factual(service, document_id, q, matches, ratio_spec, margin):
@@ -298,7 +606,22 @@ def _resolve_single_factual(service, document_id, q, matches, ratio_spec, margin
     doc_std = report.get("accounting_standard")
     if doc_std not in {"tt99", "tt200"}:
         doc_std = infer_standard_from_facts(all_facts)
-    if not ratio_spec and not margin and doc_std in {"tt99", "tt200"}:
+    if ratio_spec and doc_std in {"tt99", "tt200"}:
+        mapped_num = resolve_code_for_standard(
+            ratio_spec[1], ratio_spec[2], doc_std, source_standard="tt99"
+        )
+        mapped_den = resolve_code_for_standard(
+            ratio_spec[1], ratio_spec[3], doc_std, source_standard="tt99"
+        )
+        if mapped_num is None or mapped_den is None:
+            return AskResponse(
+                answer="Chỉ tiêu tỷ số này không thuộc hệ thống mã chỉ tiêu của báo cáo hiện tại.",
+                evidence=[],
+                mode="evidence",
+            )
+        ratio_spec = (ratio_spec[0], mapped_num[0], mapped_num[1], mapped_den[1], ratio_spec[4])
+        intent = mapped_num
+    elif not ratio_spec and not margin and doc_std in {"tt99", "tt200"}:
         resolved_intent = resolve_code_for_standard(
             intent[0], intent[1], doc_std, source_standard="tt99"
         )
@@ -314,19 +637,7 @@ def _resolve_single_factual(service, document_id, q, matches, ratio_spec, margin
         intent == ("balance", "280")
         or (doc_std == "tt200" and intent == ("balance", "270"))
     ):
-        facts = [
-            f
-            for f in all_facts
-            if f.statement == "balance"
-            and (
-                f.metric_code == "440"
-                or (
-                    doc_std != "tt99"
-                    and f.metric_code == "270"
-                    and any(tok in fold(f.metric) for tok in ("tong", "total"))
-                )
-            )
-        ]
+        facts = _select_total_assets_facts(all_facts, doc_std)
     if not facts:
         return AskResponse(
             answer="Chưa có số liệu trích xuất đủ chắc chắn cho chỉ tiêu này. Cần kiểm tra trang gốc.",
@@ -517,6 +828,12 @@ def _resolve_single_factual(service, document_id, q, matches, ratio_spec, margin
             and f.metric_code == den_code
             and f.period_label == chosen[0].period_label
         ]
+        if not denom and r_stmt == "balance" and den_code in {"280", "270"}:
+            denom = [
+                f
+                for f in _select_total_assets_facts(all_facts, doc_std)
+                if f.period_label == chosen[0].period_label
+            ]
         if len(denom) != 1:
             return AskResponse(
                 answer="Thiếu chỉ tiêu mẫu số cùng kỳ để tính tỷ số tài chính.",
@@ -691,4 +1008,233 @@ def answer_from_intent_payload(service, document_id: str, payload: dict) -> AskR
     else:
         synthetic_q = f"{phrase} {scope_text}".strip()
     return factual_answer(service, synthetic_q, document_id)
+
+
+_TABLE_CHART_STOPWORDS = frozenset(
+    {
+        "la",
+        "bao",
+        "nhieu",
+        "cho",
+        "biet",
+        "gia",
+        "tri",
+        "chi",
+        "tieu",
+        "cua",
+        "trong",
+        "bang",
+        "bieu",
+        "do",
+        "thuyet",
+        "minh",
+        "nam",
+        "quy",
+        "ky",
+        "tai",
+        "ngay",
+        "so",
+        "lieu",
+        "muc",
+        "rieng",
+        "hop",
+        "nhat",
+        "cao",
+    }
+)
+
+
+def structured_table_or_chart_answer(
+    service, question: str, document_id: str | None
+) -> AskResponse | None:
+    """Direct lookup over unverified/ocr_unverified table & chart facts when unique."""
+    if not document_id:
+        return None
+    q = fold(question)
+    if any(term in q for term in _QUALITATIVE_TERMS):
+        return None
+    if any(
+        term in q
+        for term in [
+            "tang ",
+            "giam ",
+            "tang giam",
+            "chenh lech",
+            "so voi",
+            "so sanh",
+            "ty le",
+            "ty trong",
+            "ty suat",
+            "he so",
+            "bien ",
+            "phan tram",
+            "%",
+        ]
+    ):
+        return None
+    if "hop nhat" in q and "rieng" in q:
+        return clarification(
+            "Hãy chọn một phạm vi: báo cáo riêng hoặc hợp nhất.", "multiple_scopes"
+        )
+
+    facts = [
+        f
+        for f in service.graph.get_facts(document_id)
+        if f.statement in {"table", "chart"} and f.quality != "needs_review"
+    ]
+    if not facts:
+        return None
+
+    q_clean = re.sub(r"\b\d{1,2}/\d{1,2}/20\d{2}\b", " ", q)
+    q_clean = re.sub(r"\bquy\s*(iv|iii|ii|i|[1-4])\b", " ", q_clean)
+    q_clean = re.sub(r"\b20\d{2}\b", " ", q_clean)
+    q_tokens = {
+        tok
+        for tok in re.findall(r"\w+", q_clean)
+        if len(tok) >= 2 and tok not in _TABLE_CHART_STOPWORDS
+    }
+    if not q_tokens:
+        return None
+
+    scored: list[tuple[float, int, Any]] = []
+    for fact in facts:
+        m_fold = re.sub(r"\s+", " ", fold(fact.metric)).strip()
+        if not m_fold:
+            continue
+        m_tokens = {tok for tok in re.findall(r"\w+", m_fold) if len(tok) >= 2}
+        if not m_tokens:
+            continue
+        overlap = len(m_tokens & q_tokens)
+        recall = overlap / len(m_tokens)
+        exact_sub = bool(re.search(r"\b" + re.escape(m_fold) + r"\b", q))
+        if not exact_sub and (recall < 0.75 or overlap < 2):
+            continue
+        # Require extra alignment or high precision so generic metrics don't swallow whole queries.
+        precision = overlap / len(q_tokens)
+        score = (1.5 if exact_sub else 0.0) + recall + 0.35 * precision
+        scored.append((score, len(m_tokens), fact))
+
+    if not scored:
+        return None
+
+    max_score = max(item[0] for item in scored)
+    best_group = [item[2] for item in scored if item[0] >= max_score - 0.15]
+    distinct_metrics = {re.sub(r"\s+", " ", fold(f.metric)).strip() for f in best_group}
+    if len(distinct_metrics) > 1:
+        # Prefer exact longest metric phrase match if one uniquely contains the others.
+        exact_longest = max(distinct_metrics, key=len)
+        if all(other in exact_longest for other in distinct_metrics):
+            best_group = [
+                f
+                for f in best_group
+                if re.sub(r"\s+", " ", fold(f.metric)).strip() == exact_longest
+            ]
+        else:
+            return clarification(
+                "Có nhiều chỉ tiêu tương tự trong bảng thuyết minh/biểu đồ; hãy nêu chính xác tên chỉ tiêu.",
+                "ambiguous_table_fact",
+            )
+
+    # Filter by requested scope / period if present.
+    if "hop nhat" in q:
+        best_group = [f for f in best_group if f.scope == "consolidated"]
+    elif "rieng" in q:
+        best_group = [f for f in best_group if f.scope == "separate"]
+    if not best_group:
+        return None
+
+    years = re.findall(r"\b20\d{2}\b", q)
+    quarter = re.search(r"quy\s*(iv|iii|ii|i|[1-4])\b", q)
+    dates = re.findall(r"\b(\d{1,2})/(\d{1,2})/(20\d{2})\b", q)
+    if years:
+        best_group = [
+            f
+            for f in best_group
+            if (f.period is not None and str(f.period) in years)
+            or any(y in (f.period_label or "") for y in years)
+        ]
+    if quarter:
+        q_num = {"i": "1", "ii": "2", "iii": "3", "iv": "4"}.get(quarter[1], quarter[1])
+        best_group = [f for f in best_group if (f.period_label or "").endswith("Q" + q_num)]
+    if dates:
+        wanted = {f"{int(y):04d}-{int(m):02d}-{int(d):02d}" for d, m, y in dates}
+        best_group = [f for f in best_group if f.period_label in wanted]
+    if not best_group:
+        return None
+
+    if len(best_group) > 1:
+        period_labels = {f.period_label or str(f.period or "") for f in best_group}
+        # Disambiguate distinct chronological periods ONLY when period tags are uniquely orderable.
+        orderable = re.compile(r"^(?:(?:19|20)\d{2}(?:-(?:Q[1-4]|H[12]|9M|\d{2}-\d{2}))?)$")
+        if (
+            not years
+            and not quarter
+            and not dates
+            and len(period_labels) == len(best_group)
+            and all(orderable.fullmatch(lbl) for lbl in period_labels)
+        ):
+            best_group.sort(key=lambda f: f.period_label or "", reverse=True)
+            chosen_fact = best_group[0]
+        else:
+            return clarification(
+                "Có nhiều dòng khớp chỉ tiêu trong bảng thuyết minh/biểu đồ; hãy nêu rõ kỳ hoặc bảng cần tra.",
+                "ambiguous_table_fact",
+            )
+    else:
+        chosen_fact = best_group[0]
+
+    chunk = next((c for c in service.retriever.chunks if c.id == chosen_fact.chunk_id), None)
+    if (
+        chunk is None
+        or chunk.document_id != document_id
+        or chunk.page != chosen_fact.page
+        or chunk.source != chosen_fact.source
+    ):
+        return AskResponse(
+            answer="Không đối chiếu được dữ kiện với chunk nguồn. Cần nạp lại báo cáo.",
+            evidence=[],
+            mode="evidence",
+            reason_code="invalid_provenance",
+        )
+
+    evidence = [
+        Evidence(
+            chunk_id=chunk.id,
+            source=chunk.source,
+            page=chunk.page,
+            text=chunk.text,
+            score=1.0,
+            graph_facts=[chosen_fact],
+            document_id=document_id,
+            source_url=f"/documents/{document_id}/file#page={chunk.page}",
+            bbox=chosen_fact.bbox or chunk.bbox,
+            extraction_method=chosen_fact.extraction_method,
+        )
+    ]
+    status_tag = chosen_fact.quality or "unverified"
+    warnings = [
+        (
+            "Số liệu trích từ bảng thuyết minh/biểu đồ (unverified/ocr_unverified), "
+            "chưa qua đối chiếu đẳng thức kế toán Thông tư 200/99; cần đối chiếu PDF gốc."
+        )
+    ]
+    unit_part = f" {chosen_fact.unit}" if chosen_fact.unit else ""
+    period_part = f" — {chosen_fact.period_label}" if chosen_fact.period_label else ""
+    source_kind = "biểu đồ" if chosen_fact.statement == "chart" else "bảng thuyết minh"
+    return AskResponse(
+        answer=(
+            f"{chosen_fact.metric}{period_part} ({source_kind}, trạng thái {status_tag}): "
+            f"{number(chosen_fact.value)}{unit_part} [1]. Trang PDF {chosen_fact.page}."
+        ),
+        evidence=evidence,
+        mode="structured",
+        warnings=warnings,
+        answer_status="answered",
+        reason_code="supported_table_or_chart_fact",
+        steps=[
+            f"Giới hạn dữ kiện bảng thuyết minh/biểu đồ trong báo cáo: {document_id}",
+            f"Khớp duy nhất chỉ tiêu '{chosen_fact.metric}' ({chosen_fact.statement}, quality={status_tag}).",
+            "Gắn trích dẫn bbox cấp ô/dữ kiện kèm cảnh báo chưa kiểm toán kế toán.",
+        ],
+    )
 

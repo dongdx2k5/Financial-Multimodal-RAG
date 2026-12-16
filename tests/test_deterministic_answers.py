@@ -231,3 +231,46 @@ def test_fact_value_must_agree_with_saved_source(service):
     response = service.ask("Doanh thu thuần quý 1/2026", document_id="report")
     assert response.answer_status == "insufficient_evidence"
     assert response.reason_code == "source_value_mismatch"
+
+
+def test_causal_synthesis_unblocked_end_to_end_when_note_explains_reason(tmp_path, monkeypatch):
+    from financial_rag import colab_client
+    from financial_rag.config import Settings
+    from financial_rag.models import Chunk
+    from financial_rag.service import FinancialRAGService
+
+    svc = FinancialRAGService(
+        Settings(
+            _env_file=None,
+            data_dir=tmp_path / "causal",
+            colab_gpu_url="https://demo.trycloudflare.com",
+        )
+    )
+    svc.retriever.upsert(
+        [
+            Chunk(
+                id="c-note",
+                document_id="vnm",
+                source="vnm.pdf",
+                page=31,
+                text="Giải trình chênh lệch: Doanh thu giảm do sản lượng xuất khẩu sụt giảm 12%.",
+                extraction_method="text",
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        colab_client,
+        "_post_json",
+        lambda _s, path, _body: {
+            "answer": "Doanh thu giảm do sản lượng xuất khẩu sụt giảm 12% [1].",
+            "model": "Qwen2.5-VL-3B-Instruct",
+            "elapsed_seconds": 0.15,
+        }
+        if path == "/v1/qa/synthesize"
+        else {},
+    )
+    res = svc.ask("Tại sao doanh thu giảm?", document_id="vnm", use_llm=True)
+    assert res.mode == "llm"
+    assert res.answer_status == "answered"
+    assert "12%" in res.answer
+

@@ -4,6 +4,7 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 
+from financial_rag import colab_client
 from financial_rag.colab_client import (
     ColabGPUError,
     probe,
@@ -842,6 +843,11 @@ def test_colab_lock_timeout_waits_for_concurrent_call_and_server_prompt_forbids_
         return "Doanh thu thuần là 13.217.639.635.987 VND [1]."
 
     monkeypatch.setattr(server, "_run_vlm", fake_run_vlm)
+    monkeypatch.setattr(
+        server,
+        "_run_qa_llm",
+        lambda messages, **_kwargs: (fake_run_vlm(messages), "Qwen/Qwen2.5-7B-Instruct"),
+    )
     server_res = server.synthesize(
         server.SynthesizeRequest(
             question="Doanh thu thuần?",
@@ -1133,4 +1139,476 @@ def test_colab_paddleocr_vl_table_parse_fp16_vram_budget_and_fallback(monkeypatc
     assert "paddlepaddle-gpu" not in code_src.lower()
     assert "paddlepaddle/" in code_src.lower()
     assert '"paddleocr"' not in code_src.lower()
+
+
+def test_colab_reranker_endpoint_and_client_fallback(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from scripts import colab_gpu_server as server
+
+    monkeypatch.setenv("COLAB_API_TOKEN", "")
+    monkeypatch.setattr(server, "API_TOKEN", "")
+    monkeypatch.setattr(server, "_STATE", {**server._STATE, "reranker": None})
+    monkeypatch.setattr(server, "_gpu_info", lambda: {"available": False, "name": "CPU"})
+
+    fake_st = ModuleType("sentence_transformers")
+
+    class _FakeCrossEncoder:
+        def __init__(self, model_id, device="cpu", **_kwargs):
+            self.model_id = model_id
+            self.device = device
+
+        def predict(self, pairs, batch_size=16):
+            assert batch_size == 16
+            return [0.1 if "rác" in p else 0.92 for _, p in pairs]
+
+    fake_st.CrossEncoder = _FakeCrossEncoder
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_st)
+
+    res = server.rerank(
+        server.RerankRequest(
+            query="Doanh thu thuần",
+            passages=["Trang rác mục lục", "Doanh thu thuần năm 2025 đạt 500 tỷ"],
+            top_n=2,
+        )
+    )
+    assert res["ranked_indices"] == [1, 0]
+    assert res["scores"] == [0.1, 0.92]
+    assert server.health()["models"]["reranker_loaded"] is True
+    assert server.rerank(server.RerankRequest(query="x", passages=[]))["ranked_indices"] == []
+
+    settings = Settings(
+        colab_gpu_url="https://demo.trycloudflare.com",
+        colab_rerank_enabled=True,
+        colab_rerank_candidates=10,
+    )
+    monkeypatch.setattr(
+        colab_client,
+        "_post_json",
+        lambda _s, path, _body: (
+            {"scores": [0.15, 0.95], "ranked_indices": [1, 0], "model": "BAAI/bge-reranker-v2-m3"}
+            if path == "/v1/rerank"
+            else {}
+        ),
+    )
+    ranked = colab_client.rerank_passages(settings, "Hàng tồn kho", ["chunk A", "chunk B"], top_n=2)
+    assert ranked == [(1, 0.95), (0, 0.15)]
+
+    from financial_rag.graph import KnowledgeGraph
+    from financial_rag.models import Chunk
+    from financial_rag.retrieval import HybridRetriever
+
+    graph = KnowledgeGraph(tmp_path / "g.json")
+    retriever = HybridRetriever(tmp_path / "chunks.json", graph, colab_settings=settings)
+    retriever.upsert(
+        [
+            Chunk(
+                id="c1",
+                document_id="d1",
+                source="d1.pdf",
+                page=1,
+                text="Hàng tồn kho mục lục tham khảo hàng tồn kho",
+            ),
+            Chunk(
+                id="c2",
+                document_id="d1",
+                source="d1.pdf",
+                page=12,
+                text="Chi tiết hàng tồn kho cuối kỳ đạt 120 tỷ VND",
+            ),
+        ]
+    )
+    hits = retriever.search("Hàng tồn kho", top_k=2, document_id="d1")
+    assert hits[0].chunk_id == "c2"
+
+    # When Colab reranker fails, HybridRetriever safely falls back to local hybrid ranking.
+    monkeypatch.setattr(
+        colab_client,
+        "_post_json",
+        lambda *_a, **_k: (_ for _ in ()).throw(colab_client.ColabGPUError("rerank busy")),
+    )
+    warns: list[str] = []
+    fallback_hits = retriever.search("Hàng tồn kho", top_k=2, document_id="d1", rerank_warnings=warns)
+    assert len(fallback_hits) == 2
+    assert len(warns) == 1
+
+    # Verify service.ask triggers rerank cleanly when colab_rerank_enabled=True without holding lock.
+    from financial_rag.models import Chunk as ChunkModel
+
+    svc = FinancialRAGService(
+        Settings(
+            _env_file=None,
+            data_dir=tmp_path / "svc",
+            colab_gpu_url="https://demo.trycloudflare.com",
+            colab_rerank_enabled=True,
+            colab_rerank_candidates=10,
+        )
+    )
+    c_toc = ChunkModel(
+        id="doc-r-c1",
+        document_id="rerank-doc",
+        source="r.pdf",
+        page=1,
+        text="Thuyết minh V.10 Hàng tồn kho tham khảo trang sau",
+    )
+    c_note = ChunkModel(
+        id="doc-r-c2",
+        document_id="rerank-doc",
+        source="r.pdf",
+        page=5,
+        text="Thuyết minh V.10 Hàng tồn kho gồm sữa bột và đường kính trắng",
+    )
+    svc.retriever.upsert([c_toc, c_note])
+    seen_calls: list[str] = []
+
+    import threading
+
+    def _mock_post(_s, path, _body):
+        seen_calls.append(path)
+        can_acquire = False
+
+        def _probe_lock():
+            nonlocal can_acquire
+            got = svc.lock.acquire(blocking=False)
+            if got:
+                can_acquire = True
+                svc.lock.release()
+
+        t = threading.Thread(target=_probe_lock)
+        t.start()
+        t.join(timeout=2.0)
+        assert can_acquire  # Must not hold service lock during Colab HTTP calls
+        if path == "/v1/rerank":
+            passages = _body["passages"]
+            scores = [0.96 if "sữa bột" in p else 0.12 for p in passages]
+            ranked_indices = sorted(range(len(scores)), key=lambda i: -scores[i])
+            return {
+                "scores": scores,
+                "ranked_indices": ranked_indices,
+                "model": "BAAI/bge-reranker-v2-m3",
+            }
+        return {}
+
+    monkeypatch.setattr(colab_client, "_post_json", _mock_post)
+    ans = svc.ask("Thuyết minh V.10 gồm những gì", document_id="rerank-doc", use_llm=False)
+    assert "/v1/rerank" in seen_calls
+    assert ans.evidence and ans.evidence[0].page == 5
+
+
+def test_validate_output_causal_prose_and_computed_numbers():
+    table_ev = Evidence(
+        chunk_id="tbl-1",
+        source="bctc.pdf",
+        page=5,
+        text="Doanh thu thuần  10  880.000.000  1.000.000.000",
+        score=0.9,
+    )
+    prose_ev = Evidence(
+        chunk_id="note-1",
+        source="bctc.pdf",
+        page=22,
+        text="Thuyết minh VI.1: Doanh thu giảm do sản lượng xuất khẩu sụt giảm 12% trong quý.",
+        score=0.85,
+        extraction_method="text",
+    )
+    # 1. Pure table evidence still blocks causal explanation.
+    assert validate_output(
+        "Doanh thu giảm là do nhu cầu tiêu dùng yếu [1].",
+        [table_ev],
+        "Tại sao doanh thu giảm?",
+    ) is not None
+
+    # 2. Citing real explanatory prose chunk with matching numbers is accepted (None).
+    assert (
+        validate_output(
+            "Doanh thu giảm do sản lượng xuất khẩu sụt giảm 12% [2].",
+            [table_ev, prose_ev],
+            "Tại sao doanh thu giảm?",
+        )
+        is None
+    )
+
+    # 3. Citing only the table [1] or omitting [i] on causal line is still rejected.
+    assert (
+        validate_output(
+            "Doanh thu giảm do sản lượng xuất khẩu sụt giảm 12% [1].",
+            [table_ev, prose_ev],
+            "Tại sao doanh thu giảm?",
+        )
+        is not None
+    )
+    assert (
+        validate_output(
+            "Doanh thu giảm do sản lượng xuất khẩu sụt giảm [2].\nSản lượng còn tiếp tục giảm.",
+            [table_ev, prose_ev],
+            "Tại sao doanh thu giảm?",
+        )
+        is not None
+    )
+
+    # 4. computed_numbers permits Decimal results (dot and comma variants) while blocking ungrounded numbers.
+    assert (
+        validate_output(
+            "Tăng trưởng doanh thu giảm -12,50% dựa trên số liệu [1].",
+            [table_ev],
+            computed_numbers={"12.50"},
+        )
+        is None
+    )
+    assert (
+        validate_output(
+            "Tăng trưởng doanh thu giảm 99,99% [1].",
+            [table_ev],
+            computed_numbers={"12.50"},
+        )
+        is not None
+    )
+
+
+def test_service_synthesize_labels_prose_vs_table_and_preserves_sentences(tmp_path, monkeypatch):
+    from financial_rag.models import Chunk as ChunkModel
+
+    captured: list[dict] = []
+
+    def _mock_post(_s, path, body):
+        if path == "/v1/qa/synthesize":
+            captured.append(body)
+            return {
+                "answer": "Doanh thu giảm do sản lượng xuất khẩu sụt giảm 12% [1].",
+                "model": "Qwen/Qwen2.5-VL-3B-Instruct",
+                "elapsed_seconds": 0.2,
+            }
+        raise AssertionError(f"Unexpected call: {path}")
+
+    monkeypatch.setattr(colab_client, "_post_json", _mock_post)
+    svc = FinancialRAGService(
+        Settings(
+            _env_file=None,
+            data_dir=tmp_path / "qa2",
+            colab_gpu_url="https://demo.trycloudflare.com",
+        )
+    )
+    long_prose = (
+        "Thuyết minh V.20 biến động kết quả kinh doanh trong kỳ báo cáo. " * 14
+        + "Doanh thu giảm do sản lượng xuất khẩu sụt giảm 12% do thị trường suy yếu."
+    )
+    svc.retriever.upsert(
+        [
+            ChunkModel(
+                id="note-prose",
+                document_id="doc-qa2",
+                source="qa2.pdf",
+                page=19,
+                text=long_prose,
+                extraction_method="text",
+            ),
+            ChunkModel(
+                id="tbl-num",
+                document_id="doc-qa2",
+                source="qa2.pdf",
+                page=4,
+                text="Doanh thu thuần  10  880.000.000  1.000.000.000",
+                financial_rows=[{"metric": "Doanh thu thuần", "metric_code": "10", "value": 880_000_000}],
+            ),
+        ]
+    )
+    ans = svc.ask("Tại sao doanh thu giảm?", document_id="doc-qa2", use_llm=True)
+    assert ans.mode == "llm"
+    assert ans.answer_status == "answered"
+    assert len(captured) == 1
+    sent_evidence = captured[0]["evidence"]
+    assert len(sent_evidence) <= 12000
+    assert "[LOẠI: VĂN BẢN THUYẾT MINH]" in sent_evidence
+    assert "[LOẠI: BẢNG SỐ LIỆU]" in sent_evidence
+
+
+def test_colab_qa_llm_4bit_routing_and_vram_eviction(monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from scripts import colab_gpu_server as server
+
+    class _FakeTensor:
+        def __init__(self, shape=(1, 4)):
+            self.shape = shape
+
+        def __getitem__(self, item):
+            return _FakeTensor((max(1, self.shape[-1] - 4),))
+
+        def to(self, _dev):
+            return self
+
+    class _FakeBatch(dict):
+        def to(self, _dev):
+            return self
+
+    class _CtxNoGrad:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *args):
+            return False
+
+    qa_load_kwargs: list[dict] = []
+    vlm_called = 0
+    qa_called = 0
+
+    class _FakeTokenizer:
+        def apply_chat_template(self, _msgs, tokenize=False, add_generation_prompt=True, **_kw):
+            assert not tokenize and add_generation_prompt
+            return "<qa-prompt>"
+
+        def __call__(self, _texts, return_tensors="pt"):
+            return _FakeBatch({"input_ids": _FakeTensor((1, 4))})
+
+        def decode(self, _trimmed, skip_special_tokens=True):
+            assert skip_special_tokens
+            if qa_called == 2:
+                return '{"statement": "income", "metric_code": "10", "periods": ["2025"], "operation": "lookup"}'
+            return "Doanh thu thuần năm 2025 đạt 500 tỷ VND [1]."
+
+    class _FakeCausalLM:
+        device = "cuda:0"
+
+        def eval(self):
+            return self
+
+        def generate(self, **_kwargs):
+            nonlocal qa_called
+            qa_called += 1
+            return [_FakeTensor((1, 10))]
+
+    class _FakeQwenVLM:
+        device = "cuda:0"
+
+        def eval(self):
+            return self
+
+        def generate(self, **_kwargs):
+            nonlocal vlm_called
+            vlm_called += 1
+            return [_FakeTensor((1, 10))]
+
+    class _FakeVLMProc:
+        def apply_chat_template(self, _msgs, tokenize=False, add_generation_prompt=True):
+            return "<vlm-prompt>"
+
+        def __call__(self, text=None, images=None, padding=True, return_tensors="pt"):
+            return _FakeBatch({"input_ids": _FakeTensor((1, 4))})
+
+        def decode(self, _trimmed, skip_special_tokens=True):
+            return "Doanh thu thuần năm 2025 đạt 500 tỷ VND [1]."
+
+    fake_torch = ModuleType("torch")
+    fake_torch.float16 = "float16"
+    fake_torch.float32 = "float32"
+    fake_torch.inference_mode = lambda: _CtxNoGrad()
+    fake_torch.cuda = SimpleNamespace(is_available=lambda: True, empty_cache=lambda: None)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    fake_transformers = ModuleType("transformers")
+    fake_transformers.BitsAndBytesConfig = lambda **kw: {"bnb": kw}
+    fake_transformers.AutoTokenizer = SimpleNamespace(from_pretrained=lambda *_a, **_k: _FakeTokenizer())
+    fake_transformers.AutoModelForCausalLM = SimpleNamespace(
+        from_pretrained=lambda model_id, **kw: (qa_load_kwargs.append({"model_id": model_id, **kw}), _FakeCausalLM())[1]
+    )
+    fake_transformers.AutoProcessor = SimpleNamespace(from_pretrained=lambda *_a, **_k: _FakeVLMProc())
+    fake_transformers.Qwen2_5_VLForConditionalGeneration = SimpleNamespace(
+        from_pretrained=lambda *_a, **_k: _FakeQwenVLM()
+    )
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    monkeypatch.setenv("COLAB_QA_LLM_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+    monkeypatch.setenv("COLAB_QA_4BIT", "true")
+    monkeypatch.setenv("COLAB_OFFLOAD_IDLE_MODELS", "true")
+    clean_state = {k: None for k in server._STATE}
+    # Pre-seed loaded idle heavy VLM/PaddleOCR-VL plus lightweight FP16 reranker/embedder.
+    clean_state["vlm"] = _FakeQwenVLM()
+    clean_state["processor"] = _FakeVLMProc()
+    clean_state["paddle_vl"] = object()
+    clean_state["reranker"] = object()
+    clean_state["embedder"] = object()
+    monkeypatch.setattr(server, "_STATE", clean_state)
+
+    def _dynamic_gpu():
+        used = (
+            1.2  # base CUDA/PyTorch workspace overhead on T4
+            + (3.2 if server._STATE["vlm"] is not None else 0.0)
+            + (3.0 if server._STATE["paddle_vl"] is not None else 0.0)
+            + (5.2 if server._STATE["qa_llm"] is not None else 0.0)
+            + (1.1 if server._STATE["reranker"] is not None else 0.0)
+            + (1.15 if server._STATE["embedder"] is not None else 0.0)
+        )
+        return {"available": True, "name": "Tesla T4", "vram_free_gb": round(15.0 - used, 2), "vram_total_gb": 15.0}
+
+    monkeypatch.setattr(server, "_gpu_info", _dynamic_gpu)
+
+    # 1. Text QA routes to qa_llm (4-bit FP16) and evicts vlm/paddle_vl first while keeping FP16 reranker/embedder.
+    synth = server.synthesize(
+        server.SynthesizeRequest(
+            question="Doanh thu thuần?",
+            evidence="[1] Trang 4: [LOẠI: BẢNG SỐ LIỆU]\nDoanh thu thuần 500 tỷ VND",
+        )
+    )
+    assert synth["model"] == "Qwen/Qwen2.5-7B-Instruct"
+    assert qa_called == 1 and vlm_called == 0
+    assert qa_load_kwargs[0]["torch_dtype"] == "float16"
+    assert qa_load_kwargs[0]["quantization_config"]["bnb"]["load_in_4bit"] is True
+    assert qa_load_kwargs[0]["quantization_config"]["bnb"]["bnb_4bit_compute_dtype"] == "float16"
+    assert server._STATE["vlm"] is None
+    assert server._STATE["paddle_vl"] is None
+    assert server._STATE["reranker"] is not None
+    assert server._STATE["embedder"] is not None
+
+    intent = server.parse_intent(
+        server.IntentRequest(
+            question="Doanh thu thuần?",
+            metrics=[{"statement": "income", "metric_code": "10", "phrase": "Doanh thu thuần"}],
+        )
+    )
+    assert intent["metric_code"] == "10" and qa_called == 2
+
+    h = server.health()
+    assert h["models"]["qa_llm"] == "Qwen/Qwen2.5-7B-Instruct"
+    assert h["models"]["qa_llm_loaded"] is True
+    assert "reranker_loaded" in h["models"]
+
+    # 2. Switching to image VLM (parse_chart / _run_vlm) offloads idle qa_llm when T4 VRAM is tight.
+    monkeypatch.setitem(server._STATE, "vlm", None)
+    monkeypatch.setitem(server._STATE, "processor", None)
+    monkeypatch.setitem(server._STATE, "reranker", None)
+    # Artificially trigger low free VRAM (< 4.0) while qa_llm is still loaded before loading VLM.
+    monkeypatch.setitem(server._STATE, "paddle_vl", object())
+    server._run_vlm([{"role": "user", "content": "chart"}], max_new_tokens=50)
+    assert server._STATE["qa_llm"] is None
+    assert vlm_called == 1
+
+    # 3. Empty COLAB_QA_LLM_MODEL falls back cleanly to VLM.
+    monkeypatch.setenv("COLAB_QA_LLM_MODEL", "")
+    fb = server.synthesize(
+        server.SynthesizeRequest(
+            question="Doanh thu thuần?",
+            evidence="[1] Trang 4: Doanh thu thuần 500 tỷ VND",
+        )
+    )
+    assert fb["model"] == server.VLM_MODEL_ID
+    assert vlm_called == 2
+
+    # 4. Notebook JSON sanity check for QA-3 updates.
+    from pathlib import Path
+
+    nb_path = Path(__file__).resolve().parents[1] / "colab_gpu_worker.ipynb"
+    nb_src = "\n".join(
+        "".join(cell.get("source", []))
+        for cell in json.loads(nb_path.read_text(encoding="utf-8"))["cells"]
+        if cell.get("cell_type") == "code"
+    )
+    assert "Qwen/Qwen2.5-7B-Instruct" in nb_src
+    assert "BAAI/bge-reranker-v2-m3" in nb_src
+    assert "COLAB_QA_4BIT" in nb_src
+
+
+
+
 

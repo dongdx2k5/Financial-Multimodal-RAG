@@ -192,3 +192,85 @@ def test_note_reference_is_preserved_across_note_chunks(tmp_path):
     links = extract_note_links(note_chunks, [fact])
     assert len(links) == len(note_chunks)
     assert {chunk_id for _, chunk_id, _ in links} == {chunk.id for chunk in note_chunks}
+
+
+def test_graph_expand_context_pulls_linked_note_chunk_without_displacing_primary(tmp_path):
+    from financial_rag.config import Settings
+    from financial_rag.graph import KnowledgeGraph
+    from financial_rag.models import Document, FinancialFact, PageContent
+    from financial_rag.retrieval import HybridRetriever
+
+    graph = KnowledgeGraph(tmp_path / "graph.json")
+    table_chunk = Chunk(
+        id="bs-inv",
+        document_id="doc-v10",
+        source="v10.pdf",
+        page=3,
+        text="Chỉ tiêu Hàng tồn kho mã số 140 thuyết minh V.10 số cuối năm 120.000.000",
+        financial_rows=[{"metric": "Hàng tồn kho", "metric_code": "140", "note_ref": "V.10"}],
+    )
+    note_chunk = Chunk(
+        id="note-v10",
+        document_id="doc-v10",
+        source="v10.pdf",
+        page=18,
+        text="V.10 Nguyên vật liệu và công cụ dụng cụ gồm bao bì sữa tươi và đường kính trắng.",
+        note_ref="V.10",
+    )
+    unrelated_chunk = Chunk(
+        id="other-c",
+        document_id="doc-v10",
+        source="v10.pdf",
+        page=25,
+        text="Chính sách khấu hao tài sản cố định hữu hình",
+    )
+    doc = Document(
+        id="doc-v10",
+        source="v10.pdf",
+        pages=[
+            PageContent(page=3, text=table_chunk.text),
+            PageContent(page=18, text=note_chunk.text),
+            PageContent(page=25, text=unrelated_chunk.text),
+        ],
+    )
+    facts = [
+        FinancialFact(
+            id="f-140",
+            document_id="doc-v10",
+            chunk_id="bs-inv",
+            source="v10.pdf",
+            page=3,
+            metric="Hàng tồn kho",
+            metric_code="140",
+            statement="balance",
+            value=120_000_000.0,
+            raw_value="120.000.000",
+            confidence=0.95,
+            note_ref="V.10",
+        )
+    ]
+    chunks = [table_chunk, note_chunk, unrelated_chunk]
+    graph.add_document(doc, chunks, facts)
+
+    # Top_k=1 finds ONLY bs-inv lexically ("ma so 140"), and 1-hop graph expansion appends note-v10.
+    retriever_on = HybridRetriever(
+        tmp_path / "chunks.json",
+        graph,
+        colab_settings=Settings(data_dir=tmp_path, graph_expand_context=True),
+    )
+    retriever_on.upsert(chunks)
+    hits_on = retriever_on.search("Chi tiết chỉ tiêu mã số 140 cuối năm", top_k=1, document_id="doc-v10")
+    assert hits_on[0].chunk_id == "bs-inv"
+    assert [h.chunk_id for h in hits_on] == ["bs-inv", "note-v10"]
+    assert hits_on[1].score < hits_on[0].score
+
+    # Disabling graph_expand_context returns only primary top_k hits.
+    retriever_off = HybridRetriever(
+        tmp_path / "chunks_off.json",
+        graph,
+        colab_settings=Settings(data_dir=tmp_path, graph_expand_context=False),
+    )
+    retriever_off.upsert(chunks)
+    hits_off = retriever_off.search("Chi tiết chỉ tiêu mã số 140 cuối năm", top_k=1, document_id="doc-v10")
+    assert [h.chunk_id for h in hits_off] == ["bs-inv"]
+

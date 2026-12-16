@@ -47,6 +47,9 @@ class Settings(BaseSettings):
     colab_ocr_workers: int = 2
     colab_ocr_dpi: int = 200
     colab_cache_tag: str | None = None
+    colab_rerank_enabled: bool = False
+    colab_rerank_candidates: int = 20
+    graph_expand_context: bool = True
     extract_structured_table_facts: bool = False
     colab_allow_http_local: bool = True
 
