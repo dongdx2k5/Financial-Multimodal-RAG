@@ -314,6 +314,7 @@ def _period_span(header_text: str) -> str | None:
     if (
         "sauthang" in compact
         or "bannien" in compact
+        or "giuaniendo" in compact
         or "sixmonths" in compact
         or "6months" in compact
         or "halfyear" in compact
@@ -346,6 +347,21 @@ def _period_span(header_text: str) -> str | None:
         or re.search(r"(?<!\d)12\s*(?:thang|months?)", folded)
     ):
         return "year"
+    for range_pat in (
+        r"tu\s+ngay\s+0?1/0?1/(20\d{2})\s+den\s+ngay\s+(\d{1,2})/(\d{1,2})/(20\d{2})",
+        r"tu\s+ngay\s+0?1\s+thang\s+0?1\s+nam\s+(20\d{2})\s+den\s+ngay\s+(\d{1,2})\s+thang\s+(\d{1,2})\s+nam\s+(20\d{2})",
+    ):
+        if m := re.search(range_pat, folded):
+            start_yr, _, end_mo, end_yr = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+            if start_yr == end_yr:
+                if end_mo == 3:
+                    return "quarter"
+                if end_mo == 6:
+                    return "half_year"
+                if end_mo == 9:
+                    return "nine_months"
+                if end_mo == 12:
+                    return "year"
     return None
 
 
@@ -536,16 +552,44 @@ def _detect_relative_headers(page: PageContent, kind: str) -> list[tuple[list, d
     if kind == "balance":
         prev_dt = date(ref_dt.year - 1, 12, 31)
         targets = [
-            (("so cuoi ky", "cuoi ky", "closing balance", "ending balance", "end of period"), ref_dt),
-            (("so dau ky", "dau ky", "opening balance", "beginning balance", "start of period"), prev_dt),
+            (
+                (
+                    "so cuoi ky",
+                    "cuoi ky",
+                    "so cuoi nam",
+                    "cuoi nam",
+                    "closing balance",
+                    "ending balance",
+                    "end of period",
+                ),
+                ref_dt,
+            ),
+            (
+                (
+                    "so dau ky",
+                    "dau ky",
+                    "so dau nam",
+                    "dau nam",
+                    "opening balance",
+                    "beginning balance",
+                    "start of period",
+                ),
+                prev_dt,
+            ),
         ]
     else:
         prev_year = ref_dt.year - 1
         prev_day = min(ref_dt.day, monthrange(prev_year, ref_dt.month)[1])
         prev_dt = date(prev_year, ref_dt.month, prev_day)
         targets = [
-            (("ky nay", "current period", "this period", "current year"), ref_dt),
-            (("ky truoc", "prior period", "previous period", "prior year"), prev_dt),
+            (
+                ("ky nay", "nam nay", "luy ke nam nay", "current period", "this period", "current year"),
+                ref_dt,
+            ),
+            (
+                ("ky truoc", "nam truoc", "luy ke nam truoc", "prior period", "previous period", "prior year"),
+                prev_dt,
+            ),
         ]
 
     matched: list[tuple[list, date]] = []
@@ -566,6 +610,78 @@ def _detect_relative_headers(page: PageContent, kind: str) -> list[tuple[list, d
     if c1 - c0 < page.width * 0.08:
         return []
     return matched
+
+
+def _detect_four_column_headers(page: PageContent, kind: str) -> list[tuple[list, date, str]]:
+    """Detect 4-column interim income/cashflow headers: (Quarter cur/prev, YTD cur/prev)."""
+    if kind not in {"income", "cashflow"}:
+        return []
+    ref_dt = _extract_reference_date(page.text[:650])
+    if ref_dt is None:
+        return []
+    header_words = [
+        w
+        for w in page.words
+        if w[0] > page.width * 0.42 and w[1] < page.height * 0.32 and str(w[4]).strip()
+    ]
+    if not header_words:
+        return []
+    merged_boxes: list[list] = []
+    for _, line_words in spatial_lines(header_words):
+        cur: list | None = None
+        for w in line_words:
+            if cur is None:
+                cur = [w[0], w[1], w[2], w[3], str(w[4]).strip()]
+            elif w[0] - cur[2] <= 18:
+                cur[0] = min(cur[0], w[0])
+                cur[1] = min(cur[1], w[1])
+                cur[2] = max(cur[2], w[2])
+                cur[3] = max(cur[3], w[3])
+                cur[4] = f"{cur[4]} {str(w[4]).strip()}".strip()
+            else:
+                merged_boxes.append(cur)
+                cur = [w[0], w[1], w[2], w[3], str(w[4]).strip()]
+        if cur is not None:
+            merged_boxes.append(cur)
+
+    folded_header = re.sub(
+        r"\s+", " ", fold(" ".join(str(b[4]) for b in merged_boxes))
+    ).strip()
+    has_quarter_group = bool(re.search(r"quy\s*(?:iv|iii|ii|i|[1-4])", folded_header))
+    has_ytd_group = "luy ke" in folded_header or "dau nam" in folded_header
+    if not (has_quarter_group and has_ytd_group):
+        return []
+
+    cur_boxes: list[tuple[str, list]] = []
+    prev_boxes: list[tuple[str, list]] = []
+    for box in merged_boxes:
+        label = re.sub(r"\s+", " ", fold(str(box[4]))).strip()
+        if any(p in label for p in ("nam nay", "ky nay")):
+            cur_boxes.append(("cur", box))
+        elif any(p in label for p in ("nam truoc", "ky truoc")):
+            prev_boxes.append(("prev", box))
+
+    if len(cur_boxes) != 2 or len(prev_boxes) != 2:
+        return []
+
+    combined = sorted(cur_boxes + prev_boxes, key=lambda item: item[1][0])
+    if [item[0] for item in combined] != ["cur", "prev", "cur", "prev"]:
+        return []
+    centers = [(item[1][0] + item[1][2]) / 2 for item in combined]
+    if any(centers[i + 1] - centers[i] < page.width * 0.05 for i in range(3)):
+        return []
+
+    prev_year = ref_dt.year - 1
+    prev_dt = date(prev_year, ref_dt.month, min(ref_dt.day, monthrange(prev_year, ref_dt.month)[1]))
+    ytd_span = {6: "half_year", 9: "nine_months", 12: "year"}.get(
+        ref_dt.month, "half_year" if ref_dt.month <= 6 else "nine_months"
+    )
+    return [
+        (combined[0][1], ref_dt, "quarter"),
+        (combined[1][1], prev_dt, "quarter"),
+        (combined[2][1], ref_dt, ytd_span),
+        (combined[3][1], prev_dt, ytd_span),
+    ]
 
 
 def _detect_year_headers(page: PageContent) -> list[tuple[list, date]]:
@@ -914,7 +1030,7 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
     )
     metrics_map = metrics_for_standard(detected_std)
     warnings = []
-    headers = []
+    headers: list[tuple[list, date, str | None]] = []
 
     # Check for date headers on the current page
     for w in page.words:
@@ -925,21 +1041,37 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                 dt = date(year, month, day)
             except ValueError:
                 continue
-            headers.append((w, dt))
+            headers.append((w, dt, None))
     headers.sort(key=lambda item: item[0][0])
-    if len(headers) != 2 and kind:
+    if len(headers) != 2 and kind in {"income", "cashflow"}:
+        four_headers = _detect_four_column_headers(page, kind)
+        if len(four_headers) == 4:
+            headers = list(four_headers)
+    if len(headers) not in {2, 4} and kind:
         rel_headers = _detect_relative_headers(page, kind)
         if len(rel_headers) == 2:
-            headers = rel_headers
-    if len(headers) != 2 and kind:
+            headers = [(w, dt, None) for w, dt in rel_headers]
+    if len(headers) not in {2, 4} and kind:
         year_headers = _detect_year_headers(page)
         if len(year_headers) == 2:
-            headers = year_headers
+            headers = [(w, dt, None) for w, dt in year_headers]
 
     span = _period_span(page.text[:650])
     code_lo, code_hi = page.width * 0.43, page.width * 0.50
     is_continuation = False
     statement_unit: str | None = None
+    mids: list[float] = []
+    centers: list[float] = []
+
+    def _compute_col_geometry(hdrs: list[tuple[list, date, str | None]]):
+        col_centers = [(w[0] + w[2]) / 2 for w, _, _ in hdrs]
+        col_mids = [(col_centers[i] + col_centers[i + 1]) / 2 for i in range(len(col_centers) - 1)]
+        first_gap = col_centers[1] - col_centers[0]
+        last_gap = col_centers[-1] - col_centers[-2]
+        col_starts = col_centers[0] - first_gap * 0.58
+        col_ends = col_centers[-1] + last_gap * 0.6
+        return col_centers, col_mids, col_starts, col_ends
+
     # Check if page is continuing an active statement from the preceding page
     if context and context.get("kind") and page.page == context.get("page_num", -1) + 1:
         cand_kind = context["kind"]
@@ -952,21 +1084,29 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                 for w in all_words
                 if cand_lo < (w[0] + w[2]) / 2 < cand_hi
             ) or bool(page.recovered_codes)
-            needs_stitch = len(headers) != 2 or kind is None or (cand_kind != "balance" and span is None)
+            needs_stitch = (
+                len(headers) not in {2, 4}
+                or kind is None
+                or (cand_kind != "balance" and span is None and not all(c_sp for _, _, c_sp in headers))
+            )
             if has_codes and needs_stitch:
                 kind = cand_kind
                 span = context.get("span")
                 statement_unit = context.get("unit") or _detect_statement_unit(page.text) or "VND"
-                if len(headers) == 2:
-                    centers = [(w[0] + w[2]) / 2 for w, _ in headers]
-                    boundary = sum(centers) / 2
-                    starts = centers[0] - (centers[1] - centers[0]) * 0.58
-                    ends = centers[1] + (centers[1] - centers[0]) * 0.6
-                    header_y = max(w[3] for w, _ in headers)
+                if len(headers) in {2, 4}:
+                    centers, mids, starts, ends = _compute_col_geometry(headers)
+                    header_y = max(w[3] for w, _, _ in headers)
                     code_lo, code_hi = _code_x_bounds(page, header_y, starts) or (cand_lo, cand_hi)
                 else:
-                    headers = context["headers"]
-                    boundary = context["boundary"]
+                    ctx_headers = context["headers"]
+                    headers = [
+                        (item[0], item[1], item[2] if len(item) >= 3 else None)
+                        for item in ctx_headers
+                    ]
+                    centers = context.get("centers") or [
+                        (w[0] + w[2]) / 2 for w, _, _ in headers
+                    ]
+                    mids = context.get("mids") or [context["boundary"]]
                     starts = context["starts"]
                     ends = context["ends"]
                     header_y = -10.0  # Do not clip rows near the top of a continuation page.
@@ -981,20 +1121,17 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
             if context:
                 context.clear()
             return [], []
-        if len(headers) != 2:
+        if len(headers) not in {2, 4}:
             if context:
                 context.clear()
             return [], [f"Trang {page.page}: chưa xác định chắc chắn hai cột kỳ báo cáo."]
-        centers = [(w[0] + w[2]) / 2 for w, _ in headers]
-        boundary = sum(centers) / 2
-        starts = centers[0] - (centers[1] - centers[0]) * 0.58
-        ends = centers[1] + (centers[1] - centers[0]) * 0.6
-        header_y = max(w[3] for w, _ in headers)
+        centers, mids, starts, ends = _compute_col_geometry(headers)
+        header_y = max(w[3] for w, _, _ in headers)
         code_lo, code_hi = _code_x_bounds(page, header_y, starts) or (
             page.width * 0.43,
             page.width * 0.50,
         )
-        if kind != "balance" and span is None:
+        if kind != "balance" and span is None and not all(c_sp for _, _, c_sp in headers):
             if context:
                 context.clear()
             return [], [
@@ -1006,6 +1143,7 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                 context.clear()
             return [], [f"Trang {page.page}: thiếu đơn vị tiền tệ rõ ràng."]
     assert statement_unit is not None
+    boundary = mids[0]
     lines = spatial_lines(page.words)
     chunks = []
     for row_index, (y, words) in enumerate(lines):
@@ -1048,19 +1186,23 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
             min(page.width, max(w[2] for w in words) + 2),
             max(w[3] for w in words) + 3,
         ]
-        for col, (_, dt) in enumerate(headers):
+        for col, (_, dt, col_span) in enumerate(headers):
+            col_lo = starts if col == 0 else mids[col - 1]
+            col_hi = ends if col == len(headers) - 1 else mids[col]
             col_words = [
                 w
                 for w in words
-                if starts <= (w[0] + w[2]) / 2 <= ends
-                and (((w[0] + w[2]) / 2 < boundary) == (col == 0))
+                if col_lo <= (w[0] + w[2]) / 2 <= col_hi
             ]
             if page.ocr_engine == "colab_gpu" and any(
-                (col == 0 and w[2] > boundary + 4)
-                or (col == 1 and w[0] < boundary - 4)
-                or (
+                (
                     len(str(w[4]).split()) > 1
                     and len(re.findall(r"\d[\d.,]*", str(w[4]))) > 1
+                )
+                or (col > 0 and w[0] < centers[col - 1] + (centers[col] - centers[col - 1]) * 0.25)
+                or (
+                    col < len(headers) - 1
+                    and w[2] > centers[col] + (centers[col + 1] - centers[col]) * 0.75
                 )
                 for w in col_words
             ):
@@ -1074,8 +1216,7 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                     w[4]
                     for w in sorted(page.secondary_words, key=lambda w: w[0])
                     if abs((w[1] + w[3]) / 2 - y) <= 4
-                    and starts <= (w[0] + w[2]) / 2 <= ends
-                    and (((w[0] + w[2]) / 2 < boundary) == (col == 0))
+                    and col_lo <= (w[0] + w[2]) / 2 <= col_hi
                 )
                 if money(alternative) is not None:
                     recognition_note = (code_note or "") + (
@@ -1088,7 +1229,8 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                     f"Trang {page.page}, mã {code}, cột {dt}: số OCR không chắc chắn ({raw}); bỏ khỏi phép tính."
                 )
                 continue
-            period, period_kind = _format_period(dt, kind, span)
+            effective_span = col_span or span
+            period, period_kind = _format_period(dt, kind, effective_span)
             values.append(
                 {
                     "metric": metrics_map[kind][code],
@@ -1139,6 +1281,8 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                     "kind": kind,
                     "span": span,
                     "headers": headers,
+                    "centers": centers,
+                    "mids": mids,
                     "boundary": boundary,
                     "starts": starts,
                     "ends": ends,

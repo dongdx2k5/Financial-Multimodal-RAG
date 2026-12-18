@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     postgres_dsn: str | None = None
     embedding_dim: int | None = None
 
+    # Optional API Bearer Authentication (empty/None disables auth for local UI)
+    api_auth_token: str | None = None
+
     @property
     def index_dir(self) -> Path:
         return self.data_dir / "index"

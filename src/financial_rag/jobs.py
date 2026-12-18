@@ -30,23 +30,26 @@ class JobStore:
         if changed and path:
             atomic_json(self.path, self.records)
 
-    def create(self, name):
+    def create(self, name, metadata=None):
         if self.store is not None:
             key = uuid4().hex
-            self.store.create_job(key, name)
+            self.store.create_job(key, name, metadata=metadata)
             return key
         with self.lock:
             if sum(r["status"] in {"queued", "running"} for r in self.records.values()) >= 8:
                 raise ValueError("Hàng đợi đã đủ 8 tài liệu; chờ xử lý xong rồi thử lại.")
             key = uuid4().hex
             now = datetime.now(UTC).isoformat()
-            self.records[key] = {
+            record = {
                 "id": key,
                 "name": name,
                 "status": "queued",
                 "created_at": now,
                 "updated_at": now,
             }
+            if metadata is not None:
+                record["metadata"] = metadata
+            self.records[key] = record
             # Retain the last 200 results; never evict an active job.
             finished = [
                 k for k, r in self.records.items() if r["status"] not in {"queued", "running"}

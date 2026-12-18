@@ -4,7 +4,7 @@ import re
 from decimal import Decimal
 from typing import Any
 
-from .calculator import calculate, evaluate_formula
+from .calculator import CURRENCY_SCALES, calculate, evaluate_formula
 from .extraction import parse_vietnamese_number
 from .financial_tables import (
     fold,
@@ -1235,6 +1235,298 @@ def structured_table_or_chart_answer(
             f"Giới hạn dữ kiện bảng thuyết minh/biểu đồ trong báo cáo: {document_id}",
             f"Khớp duy nhất chỉ tiêu '{chosen_fact.metric}' ({chosen_fact.statement}, quality={status_tag}).",
             "Gắn trích dẫn bbox cấp ô/dữ kiện kèm cảnh báo chưa kiểm toán kế toán.",
+        ],
+    )
+
+
+def detect_multi_document_targets(
+    service,
+    question: str,
+    explicit_doc_ids: list[str] | None = None,
+) -> list[str] | None:
+    """Detect whether a query targets >= 2 indexed reports (multi-company or time series)."""
+    if explicit_doc_ids:
+        unique_ids: list[str] = []
+        for doc_id in explicit_doc_ids:
+            if doc_id and doc_id not in unique_ids:
+                unique_ids.append(doc_id)
+        return unique_ids if len(unique_ids) >= 2 else None
+
+    indexed_ids = {c.document_id for c in service.retriever.chunks}
+    reports = [
+        r for r in service.graph.list_reports() if r.get("id") in indexed_ids and r.get("ticker")
+    ]
+    if len(reports) < 2:
+        return None
+
+    by_ticker: dict[str, list[dict[str, Any]]] = {}
+    for rep in reports:
+        ticker = str(rep["ticker"]).strip().upper()
+        if len(ticker) >= 2 and ticker.isalnum():
+            by_ticker.setdefault(ticker, []).append(rep)
+
+    matched_tickers: list[str] = []
+    for ticker in sorted(by_ticker, key=len, reverse=True):
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(ticker)}(?![A-Za-z0-9])", question, re.IGNORECASE):
+            matched_tickers.append(ticker)
+
+    if not matched_tickers:
+        return None
+
+    q_years = [int(y) for y in re.findall(r"\b(20\d{2})\b", fold(question))]
+    if len(matched_tickers) >= 2:
+        chosen_ids: list[str] = []
+        for ticker in matched_tickers:
+            reps = sorted(
+                by_ticker[ticker],
+                key=lambda r: (int(r.get("year") or 0), str(r.get("id"))),
+                reverse=True,
+            )
+            picked = None
+            if q_years:
+                for rep in reps:
+                    if rep.get("year") in q_years:
+                        picked = rep
+                        break
+            picked = picked or reps[0]
+            if picked["id"] not in chosen_ids:
+                chosen_ids.append(picked["id"])
+        return chosen_ids if len(chosen_ids) >= 2 else None
+
+    only_ticker = matched_tickers[0]
+    ticker_reps = by_ticker[only_ticker]
+    if len(ticker_reps) < 2:
+        return None
+
+    q_fold = fold(question)
+    multi_period_signal = len(set(q_years)) >= 2 or any(
+        phrase in q_fold
+        for phrase in (
+            "qua cac nam",
+            "xu huong",
+            "chuoi thoi gian",
+            "cac nam",
+            "nhieu nam",
+            "so sanh",
+            "tang truong",
+            "bien dong",
+        )
+    )
+    if not multi_period_signal:
+        return None
+
+    sorted_reps = sorted(
+        ticker_reps,
+        key=lambda r: (int(r.get("year") or 0), str(r.get("id"))),
+    )
+    if len(set(q_years)) >= 2:
+        filtered = [r for r in sorted_reps if r.get("year") in q_years]
+        if len(filtered) >= 2:
+            return [r["id"] for r in filtered]
+    return [r["id"] for r in sorted_reps]
+
+
+def multi_document_answer(
+    service,
+    question: str,
+    document_ids: list[str],
+) -> AskResponse | None:
+    """Resolve deterministic comparison or time-series QA across >= 2 reports."""
+    q = expand_query(question)
+    if any(term in q for term in _QUALITATIVE_TERMS):
+        return None
+
+    matched_intent: tuple[str, str, str] | None = None
+    for phrase, stmt, code in sorted(INTENTS, key=lambda item: len(item[0]), reverse=True):
+        if re.search(r"\b" + re.escape(phrase) + r"\b", q):
+            matched_intent = (phrase, stmt, code)
+            break
+
+    if matched_intent is None:
+        return clarification(
+            "Chưa nhận diện được chỉ tiêu tài chính cụ thể để so sánh giữa nhiều báo cáo.",
+            "unsupported_multi_doc_metric",
+        )
+
+    phrase, base_stmt, base_code = matched_intent
+    wanted_scope = "consolidated" if "hop nhat" in q else ("separate" if "rieng" in q else None)
+    wanted_years = {int(y) for y in re.findall(r"\b(20\d{2})\b", q)}
+
+    collected: list[tuple[Any, Any, dict[str, Any]]] = []
+    for doc_id in document_ids:
+        meta = service.store.get_document_metadata(doc_id) or service.graph.get_report(doc_id) or {}
+        doc_std = meta.get("accounting_standard")
+        all_doc_facts = service.store.load_facts(doc_id) or service.graph.get_facts(doc_id)
+        if doc_std not in {"tt99", "tt200"}:
+            doc_std = infer_standard_from_facts(all_doc_facts)
+        resolved = resolve_code_for_standard(base_stmt, base_code, doc_std, source_standard="tt99")
+        if resolved is None:
+            continue
+        tgt_stmt, tgt_code = resolved
+        facts = service.store.get_facts_by_code(doc_id, tgt_stmt, tgt_code)
+        if not facts:
+            facts = service.graph.get_facts(doc_id, statement=tgt_stmt, metric_code=tgt_code)
+        facts = [f for f in facts if f.quality != "needs_review"]
+        if wanted_scope:
+            facts = [f for f in facts if f.scope == wanted_scope]
+        if wanted_years:
+            year_filtered = [
+                f
+                for f in facts
+                if f.period in wanted_years
+                or any(str(y) in (f.period_label or "") for y in wanted_years)
+            ]
+            if year_filtered:
+                facts = year_filtered
+        if not facts:
+            continue
+
+        facts.sort(
+            key=lambda f: (
+                f.quality == "verified",
+                f.period_label or str(f.period or ""),
+            ),
+            reverse=True,
+        )
+        chosen_fact = facts[0]
+        chunk = next((c for c in service.retriever.chunks if c.id == chosen_fact.chunk_id), None)
+        if (
+            chunk is None
+            or chunk.document_id != doc_id
+            or chunk.page != chosen_fact.page
+            or chunk.source != chosen_fact.source
+        ):
+            continue
+        collected.append((chosen_fact, chunk, meta))
+
+    # Deduplicate same (ticker, period_label, scope) preferring verified / later document
+    deduped: list[tuple[Any, Any, dict[str, Any]]] = []
+    seen_keys: dict[tuple[str, str, str], int] = {}
+    for item in collected:
+        f, _, _ = item
+        key = (
+            (f.ticker or f.document_id or "").upper(),
+            f.period_label or str(f.period or ""),
+            f.scope or "unknown",
+        )
+        if key in seen_keys:
+            prev_idx = seen_keys[key]
+            if f.quality == "verified" and deduped[prev_idx][0].quality != "verified":
+                deduped[prev_idx] = item
+        else:
+            seen_keys[key] = len(deduped)
+            deduped.append(item)
+
+    if len(deduped) < 2:
+        return AskResponse(
+            answer="Chưa đủ dữ kiện hợp lệ ở ít nhất 2 báo cáo để so sánh hoặc lập chuỗi thời gian.",
+            evidence=[],
+            mode="evidence",
+            answer_status="insufficient_evidence",
+            reason_code="insufficient_multi_doc_facts",
+        )
+
+    tickers = {(f.ticker or f.document_id or "").upper() for f, _, _ in deduped}
+    same_ticker = len(tickers) == 1
+    if same_ticker:
+        deduped.sort(key=lambda item: (item[0].period_label or str(item[0].period or ""), item[0].page))
+
+    evidence: list[Evidence] = []
+    lines: list[str] = []
+    for idx, (f, chunk, meta) in enumerate(deduped, 1):
+        evidence.append(
+            Evidence(
+                chunk_id=chunk.id,
+                source=chunk.source,
+                page=chunk.page,
+                text=chunk.text,
+                score=1.0,
+                graph_facts=[f],
+                document_id=f.document_id,
+                source_url=f"/documents/{f.document_id}/file#page={chunk.page}",
+                bbox=f.bbox or chunk.bbox,
+                extraction_method=f.extraction_method,
+            )
+        )
+        label = (f.ticker or meta.get("name") or f.document_id or "").strip()
+        std_tag = (
+            f" ({f.accounting_standard.upper()})"
+            if f.accounting_standard in {"tt99", "tt200"}
+            else ""
+        )
+        lines.append(
+            f"[{idx}] {label}{std_tag} — kỳ {f.period_label or f.period}: "
+            f"{number(f.value)} {f.unit or ''} (trang {f.page})."
+        )
+
+    def _unit_scale(unit: str | None) -> Decimal | None:
+        if not unit:
+            return None
+        return CURRENCY_SCALES.get(" ".join(unit.casefold().split()))
+
+    warnings: list[str] = []
+    calc_summary = ""
+    mode: str = "structured"
+    reason_code = "supported_time_series" if same_ticker or len(deduped) >= 3 else "supported_multi_document_comparison"
+
+    if len(deduped) == 2:
+        f1, f2 = deduped[0][0], deduped[1][0]
+        s1, s2 = _unit_scale(f1.unit), _unit_scale(f2.unit)
+        compatible = (
+            f1.unit
+            and f2.unit
+            and (f1.unit == f2.unit or (s1 is not None and s2 is not None))
+            and f1.scope == f2.scope
+            and f1.period_kind == f2.period_kind
+        )
+        if compatible:
+            assert s1 is not None or f1.unit == f2.unit
+            scale1 = s1 if s1 is not None and s2 is not None else Decimal(1)
+            scale2 = s2 if s1 is not None and s2 is not None else Decimal(1)
+            v1 = Decimal(str(f1.value)) * scale1
+            v2 = Decimal(str(f2.value)) * scale2
+            diff = (v2 - v1) / scale1
+            diff_str = f"{decimal_vi(diff, 2)} {f1.unit}"
+            if v1 > 0:
+                pct = ((v2 - v1) / v1) * Decimal(100)
+                calc_summary = f"\nChênh lệch ({deduped[1][0].ticker or 'Báo cáo 2'} so với {deduped[0][0].ticker or 'Báo cáo 1'}): {diff_str} ({decimal_vi(pct, 2)}%)."
+            else:
+                calc_summary = f"\nChênh lệch: {diff_str}."
+            mode = "calculation"
+            reason_code = "supported_multi_document_comparison"
+    elif same_ticker and len(deduped) >= 3:
+        first_f, last_f = deduped[0][0], deduped[-1][0]
+        s1, s2 = _unit_scale(first_f.unit), _unit_scale(last_f.unit)
+        if (
+            first_f.unit
+            and last_f.unit
+            and (first_f.unit == last_f.unit or (s1 is not None and s2 is not None))
+            and first_f.period_kind == last_f.period_kind
+            and first_f.scope == last_f.scope
+        ):
+            scale1 = s1 if s1 is not None and s2 is not None else Decimal(1)
+            scale2 = s2 if s1 is not None and s2 is not None else Decimal(1)
+            v1 = Decimal(str(first_f.value)) * scale1
+            v2 = Decimal(str(last_f.value)) * scale2
+            if v1 > 0:
+                pct = ((v2 - v1) / v1) * Decimal(100)
+                calc_summary = (
+                    f"\nBiến động từ {first_f.period_label} đến {last_f.period_label}: "
+                    f"{decimal_vi(pct, 2)}%."
+                )
+
+    header = f"Tổng hợp chỉ tiêu '{deduped[0][0].metric}' qua {len(deduped)} báo cáo:"
+    return AskResponse(
+        answer=header + "\n" + "\n".join(lines) + calc_summary,
+        evidence=evidence,
+        mode=mode,  # type: ignore[arg-type]
+        warnings=warnings,
+        answer_status="answered",
+        reason_code=reason_code,
+        steps=[
+            f"Xác định {len(deduped)} báo cáo mục tiêu và dịch mã chỉ tiêu '{phrase}' theo chuẩn từng báo cáo.",
+            "Kiểm tra provenance và loại trùng theo (ticker, kỳ, phạm vi).",
+            "Tổng hợp số liệu và tính biến động bằng Decimal." if calc_summary else "Tổng hợp bảng chuỗi số liệu có trích dẫn.",
         ],
     )
 

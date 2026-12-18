@@ -132,7 +132,8 @@ class FinancialSQLiteStore:
                     completed_pages INTEGER DEFAULT 0,
                     total_pages INTEGER,
                     result_json TEXT,
-                    error TEXT
+                    error TEXT,
+                    metadata_json TEXT
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs (created_at DESC);
@@ -180,6 +181,13 @@ class FinancialSQLiteStore:
                         "suggested_value": "REAL",
                         "suggested_raw_value": "TEXT",
                         "suggestion_note": "TEXT",
+                    },
+                )
+                self._ensure_columns(
+                    conn,
+                    "jobs",
+                    {
+                        "metadata_json": "TEXT",
                     },
                 )
 
@@ -654,7 +662,9 @@ class FinancialSQLiteStore:
                 (now,),
             )
 
-    def create_job(self, job_id: str, name: str) -> dict[str, Any]:
+    def create_job(
+        self, job_id: str, name: str, metadata: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         with self._connection() as conn:
             active = conn.execute(
                 "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')"
@@ -662,12 +672,13 @@ class FinancialSQLiteStore:
             if active >= 8:
                 raise ValueError("Hàng đợi đã đủ 8 tài liệu; chờ xử lý xong rồi thử lại.")
             now = datetime.now(UTC).isoformat()
+            metadata_json = json.dumps(metadata, ensure_ascii=False) if metadata is not None else None
             conn.execute(
                 """
-                INSERT INTO jobs (id, name, status, created_at, updated_at, completed_pages)
-                VALUES (?, ?, 'queued', ?, ?, 0)
+                INSERT INTO jobs (id, name, status, created_at, updated_at, completed_pages, metadata_json)
+                VALUES (?, ?, 'queued', ?, ?, 0, ?)
                 """,
-                (job_id, name, now, now),
+                (job_id, name, now, now, metadata_json),
             )
             # Retain the latest 200 finished jobs.
             conn.execute(
@@ -732,4 +743,7 @@ class FinancialSQLiteStore:
         }
         if row["result_json"]:
             item["result"] = json.loads(row["result_json"])
+        row_dict = dict(row)
+        if row_dict.get("metadata_json"):
+            item["metadata"] = json.loads(row_dict["metadata_json"])
         return {k: v for k, v in item.items() if v is not None or k in {"id", "name", "status", "created_at", "updated_at"}}

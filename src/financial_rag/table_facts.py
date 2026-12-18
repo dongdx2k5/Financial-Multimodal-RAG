@@ -57,6 +57,11 @@ def parse_table_number(raw: str) -> float | None:
     inner = text.strip("() %").strip()
     if not inner or not any(ch.isdigit() for ch in inner):
         return None
+    if re.search(r"\s", inner):
+        normalized_ws = re.sub(r"\s+", " ", inner)
+        if not re.fullmatch(r"[-+]?\d{1,3}(?: \d{3})+(?:,\d+)?", normalized_ws):
+            return None
+        inner = normalized_ws
     try:
         val = _parse_vi_number(inner)
     except ValueError:

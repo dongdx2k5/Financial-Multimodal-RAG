@@ -565,12 +565,116 @@ class FinancialRAGService:
                 }
             return calculate(operation, left, right, allow_cross_document=True)
 
+    def get_metric_timeseries(
+        self,
+        ticker: str,
+        statement: str,
+        metric_code: str,
+        *,
+        canonical_metric: str | None = None,
+        scope: str | None = None,
+    ) -> dict[str, Any]:
+        """Collect an ordered Decimal time series for a ticker across all ingested reports."""
+        from decimal import Decimal
+
+        from .calculator import CURRENCY_SCALES
+        from .financial_tables import infer_standard_from_facts, resolve_code_for_standard
+
+        clean_ticker = (ticker or "").strip().upper()
+        if not clean_ticker:
+            raise ValueError("Cần cung cấp mã cổ phiếu (ticker).")
+
+        with self.lock:
+            reports = [
+                r
+                for r in self.graph.list_reports()
+                if str(r.get("ticker") or "").strip().upper() == clean_ticker
+            ]
+            if not reports:
+                raise ValueError(f"Không tìm thấy báo cáo nào cho mã {clean_ticker}.")
+
+            points_map: dict[tuple[str, str], FinancialFact] = {}
+            for rep in sorted(reports, key=lambda r: (int(r.get("year") or 0), str(r.get("id")))):
+                doc_id = str(rep["id"])
+                meta = self.store.get_document_metadata(doc_id) or rep
+                doc_std = meta.get("accounting_standard")
+                all_facts = self.store.load_facts(doc_id) or self.graph.get_facts(doc_id)
+                if doc_std not in {"tt99", "tt200"}:
+                    doc_std = infer_standard_from_facts(all_facts)
+                resolved = resolve_code_for_standard(
+                    statement,
+                    metric_code,
+                    doc_std,
+                    canonical_metric=canonical_metric,
+                )
+                if resolved is None:
+                    continue
+                tgt_stmt, tgt_code = resolved
+                facts = self.store.get_facts_by_code(doc_id, tgt_stmt, tgt_code)
+                if not facts:
+                    facts = self.graph.get_facts(doc_id, statement=tgt_stmt, metric_code=tgt_code)
+                for fact in facts:
+                    if fact.quality == "needs_review":
+                        continue
+                    if scope and fact.scope != scope:
+                        continue
+                    p_label = fact.period_label or (str(fact.period) if fact.period else "")
+                    if not p_label:
+                        continue
+                    key = (p_label, fact.scope or "unknown")
+                    existing = points_map.get(key)
+                    if existing is None or (
+                        fact.quality == "verified" and existing.quality != "verified"
+                    ):
+                        points_map[key] = fact
+
+            ordered = sorted(
+                points_map.values(),
+                key=lambda f: (f.period_label or str(f.period or ""), f.scope or ""),
+            )
+            growth_steps: list[dict[str, Any]] = []
+            for idx in range(1, len(ordered)):
+                prev_f, cur_f = ordered[idx - 1], ordered[idx]
+                if prev_f.scope != cur_f.scope or prev_f.period_kind != cur_f.period_kind:
+                    continue
+                s1 = CURRENCY_SCALES.get(" ".join((prev_f.unit or "").casefold().split()))
+                s2 = CURRENCY_SCALES.get(" ".join((cur_f.unit or "").casefold().split()))
+                if not prev_f.unit or not cur_f.unit or (
+                    prev_f.unit != cur_f.unit and (s1 is None or s2 is None)
+                ):
+                    continue
+                scale1 = s1 if s1 is not None and s2 is not None else Decimal(1)
+                scale2 = s2 if s1 is not None and s2 is not None else Decimal(1)
+                v1 = Decimal(str(prev_f.value)) * scale1
+                v2 = Decimal(str(cur_f.value)) * scale2
+                diff = (v2 - v1) / scale1
+                pct = ((v2 - v1) / v1 * Decimal(100)) if v1 > 0 else None
+                growth_steps.append(
+                    {
+                        "from_period": prev_f.period_label,
+                        "to_period": cur_f.period_label,
+                        "scope": cur_f.scope,
+                        "difference": str(diff),
+                        "growth_percent": str(pct.quantize(Decimal("0.01"))) if pct is not None else None,
+                        "unit": prev_f.unit,
+                    }
+                )
+            return {
+                "ticker": clean_ticker,
+                "statement": statement,
+                "metric_code": metric_code,
+                "canonical_metric": canonical_metric,
+                "points": [f.model_dump() for f in ordered],
+                "growth_steps": growth_steps,
+            }
+
     def ask(
         self,
         question: str,
         top_k: int | None = None,
         document_id: str | None = None,
         use_llm: bool = False,
+        document_ids: list[str] | None = None,
     ) -> AskResponse:
         warnings: list[str] = []
         target_k = top_k or self.settings.retrieval_top_k
@@ -593,14 +697,41 @@ class FinancialRAGService:
                 INTENTS,
                 answer_from_intent_payload,
                 decimal_vi,
+                detect_multi_document_targets,
                 factual_answer,
                 matches_numeric_source,
+                multi_document_answer,
                 number,
                 structured_table_or_chart_answer,
             )
             from .financial_tables import fold
 
             reports = {chunk.document_id for chunk in self.retriever.chunks}
+            if document_ids:
+                missing_ids = [did for did in document_ids if did not in reports]
+                if missing_ids:
+                    return AskResponse(
+                        answer="Không có nội dung đã lập chỉ mục cho báo cáo được chọn.",
+                        evidence=[],
+                        mode="evidence",
+                        answer_status="insufficient_evidence",
+                        reason_code="document_not_indexed",
+                        warnings=warnings,
+                    )
+                if len(document_ids) == 1 and not document_id:
+                    document_id = document_ids[0]
+            if not document_id and ((document_ids and len(document_ids) >= 2) or len(reports) > 1):
+                multi_targets = detect_multi_document_targets(
+                    self, question, explicit_doc_ids=document_ids
+                )
+                if multi_targets and len(multi_targets) >= 2:
+                    multi_res = multi_document_answer(self, question, multi_targets)
+                    if multi_res is not None:
+                        if use_llm:
+                            multi_res.warnings.append(
+                                "Đã bỏ qua use_llm: câu hỏi so sánh/chuỗi thời gian được giải bằng quy tắc và phép tính Decimal cục bộ."
+                            )
+                        return multi_res
             if not document_id and len(reports) == 1:
                 document_id = next(iter(reports))
             if not document_id and len(reports) > 1:

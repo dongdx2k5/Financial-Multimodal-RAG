@@ -216,10 +216,12 @@ class FinancialPostgresStore:
                     completed_pages INTEGER DEFAULT 0,
                     total_pages INTEGER,
                     result_json JSONB,
-                    error TEXT
+                    error TEXT,
+                    metadata_json JSONB
                 )
                 """
             )
+            conn.execute("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS metadata_json JSONB")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs (created_at DESC)"
             )
@@ -830,7 +832,9 @@ class FinancialPostgresStore:
                 (now,),
             )
 
-    def create_job(self, job_id: str, name: str) -> dict[str, Any]:
+    def create_job(
+        self, job_id: str, name: str, metadata: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         with self._connection() as conn:
             active_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM jobs WHERE status IN ('queued', 'running')"
@@ -839,12 +843,13 @@ class FinancialPostgresStore:
             if active >= 8:
                 raise ValueError("Hàng đợi đã đủ 8 tài liệu; chờ xử lý xong rồi thử lại.")
             now = datetime.now(UTC).isoformat()
+            metadata_json = json.dumps(metadata, ensure_ascii=False) if metadata is not None else None
             conn.execute(
                 """
-                INSERT INTO jobs (id, name, status, created_at, updated_at, completed_pages)
-                VALUES (%s, %s, 'queued', %s, %s, 0)
+                INSERT INTO jobs (id, name, status, created_at, updated_at, completed_pages, metadata_json)
+                VALUES (%s, %s, 'queued', %s, %s, 0, %s::jsonb)
                 """,
-                (job_id, name, now, now),
+                (job_id, name, now, now, metadata_json),
             )
             conn.execute(
                 """
@@ -891,14 +896,18 @@ class FinancialPostgresStore:
         result_json = (
             json.dumps(result_val, ensure_ascii=False) if result_val is not None else None
         )
+        metadata_val = job_row.get("metadata")
+        metadata_json = (
+            json.dumps(metadata_val, ensure_ascii=False) if metadata_val is not None else None
+        )
         with self._connection() as conn:
             conn.execute(
                 """
                 INSERT INTO jobs (
                     id, name, status, created_at, updated_at, completed_pages,
-                    total_pages, result_json, error
+                    total_pages, result_json, error, metadata_json
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb)
                 ON CONFLICT (id) DO UPDATE SET
                     name = EXCLUDED.name,
                     status = EXCLUDED.status,
@@ -907,7 +916,8 @@ class FinancialPostgresStore:
                     completed_pages = EXCLUDED.completed_pages,
                     total_pages = EXCLUDED.total_pages,
                     result_json = EXCLUDED.result_json,
-                    error = EXCLUDED.error
+                    error = EXCLUDED.error,
+                    metadata_json = EXCLUDED.metadata_json
                 """,
                 (
                     job_row["id"],
@@ -919,6 +929,7 @@ class FinancialPostgresStore:
                     job_row.get("total_pages"),
                     result_json,
                     job_row.get("error"),
+                    metadata_json,
                 ),
             )
 
@@ -948,6 +959,8 @@ class FinancialPostgresStore:
         }
         if row["result_json"] is not None:
             item["result"] = _json_val(row["result_json"])
+        if row.get("metadata_json") is not None:
+            item["metadata"] = _json_val(row["metadata_json"])
         return {
             k: v
             for k, v in item.items()

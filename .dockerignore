@@ -1,0 +1,12 @@
+.venv
+.git
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+data
+.env
+tests
+docs
+samples
+colab_gpu_worker.ipynb
