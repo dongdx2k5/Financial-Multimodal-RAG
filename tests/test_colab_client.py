@@ -1609,6 +1609,223 @@ def test_colab_qa_llm_4bit_routing_and_vram_eviction(monkeypatch):
     assert "COLAB_QA_4BIT" in nb_src
 
 
+def test_dedupe_boxes_collapses_overlapping_duplicates_on_server_and_client(tmp_path):
+    import pymupdf
+
+    from financial_rag.ingestion import DocumentLoader
+    from scripts import colab_gpu_server as server
+
+    # Two nearly identical overlapping boxes (like page 6 charts) + one distinct box.
+    dup_a = [344.71, 565.07, 553.83, 734.64]  # larger
+    dup_b = [344.92, 565.18, 553.42, 701.98]  # smaller duplicate inside dup_a
+    other = [40.0, 100.0, 220.0, 260.0]
+
+    deduped = server._dedupe_boxes([dup_b, other, dup_a, [10.0, 10.0, 10.0, 50.0]])
+    assert deduped == [dup_a, other]
+
+    pdf_path = tmp_path / "dedupe.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=600, height=850)
+        payload = {
+            "lines": [],
+            "tables": [dup_b, dup_a, other],
+            "charts": [dup_b, dup_a, other],
+            "structured_tables": [],
+            "warnings": [],
+        }
+        _spans, tboxes, cboxes, _st, _warns = DocumentLoader._decode_colab_page_payload(
+            page, payload, 1.0, (0, 0)
+        )
+        assert len(tboxes) == 2
+        assert len(cboxes) == 2
+        assert tboxes[0] == pytest.approx(dup_a, abs=1e-2)
+        assert tboxes[1] == pytest.approx(other, abs=1e-2)
+        assert cboxes[0] == pytest.approx(dup_a, abs=1e-2)
+        assert cboxes[1] == pytest.approx(other, abs=1e-2)
+        pdf.save(pdf_path)
+
+
+def test_colab_paddle_vl_time_budget_and_truncated_stop_fallback(monkeypatch):
+    import base64
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import numpy as np
+
+    from scripts import colab_gpu_server as server
+
+    class _FakePILImage:
+        def __init__(self, width=400, height=300):
+            self.width = width
+            self.height = height
+
+        def convert(self, _mode):
+            return self
+
+        def crop(self, box):
+            return _FakePILImage(max(1, box[2] - box[0]), max(1, box[3] - box[1]))
+
+        def resize(self, size, *_args):
+            return _FakePILImage(size[0], size[1])
+
+        def __array__(self, dtype=None):
+            return np.zeros((self.height, self.width, 3), dtype=dtype or np.uint8)
+
+    if "PIL" not in sys.modules:
+        fake_pil = ModuleType("PIL")
+        fake_image_mod = ModuleType("PIL.Image")
+        fake_image_mod.open = lambda _bio: _FakePILImage()
+        fake_pil.Image = fake_image_mod
+        monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+        monkeypatch.setitem(sys.modules, "PIL.Image", fake_image_mod)
+        b64 = base64.b64encode(b"fake-jpg").decode("ascii")
+        sample_img = _FakePILImage(100, 100)
+    else:
+        from PIL import Image
+
+        img = Image.new("RGB", (400, 300), color="white")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        sample_img = Image.new("RGB", (100, 100), color="white")
+
+    for slot in ("doclayout", "ocr", "vietocr", "slanet", "paddle_vl", "paddle_processor"):
+        monkeypatch.setitem(server._STATE, slot, None)
+    monkeypatch.setenv("COLAB_TABLE_ENGINE", "paddleocr_vl")
+    monkeypatch.setenv("COLAB_PADDLE_VL_PAGE_BUDGET", "15")
+    monkeypatch.setenv("COLAB_PADDLE_VL_TABLE_TIMEOUT", "10")
+
+    class _FakeDetBoxes:
+        xyxy = SimpleNamespace(
+            cpu=lambda: SimpleNamespace(
+                numpy=lambda: np.array(
+                    [
+                        [20.0, 20.0, 380.0, 140.0],
+                        [20.0, 160.0, 380.0, 280.0],
+                    ]
+                )
+            )
+        )
+        cls = SimpleNamespace(cpu=lambda: SimpleNamespace(numpy=lambda: np.array([5, 5])))
+
+        def __len__(self):
+            return 2
+
+    class _FakeDocLayout:
+        def predict(self, *_args, **_kwargs):
+            return [SimpleNamespace(names={5: "table"}, boxes=_FakeDetBoxes())]
+
+    class _FakeSLANet:
+        def __call__(self, _bgr):
+            return SimpleNamespace(
+                cell_bboxes=[[[5, 5, 160, 40], [160, 5, 340, 40]]],
+                logic_points=[[[0, 0, 0, 0], [0, 0, 1, 1]]],
+            )
+
+    monkeypatch.setattr(server, "_get_doclayout", lambda: _FakeDocLayout())
+    monkeypatch.setattr(server, "_get_vietocr", lambda: (_ for _ in ()).throw(RuntimeError("skip")))
+    monkeypatch.setattr(server, "_run_rapidocr_lines", lambda _img: [])
+    monkeypatch.setitem(server._STATE, "slanet", _FakeSLANet())
+
+    # 1. When page elapsed time exceeds budget, parse_page skips PaddleOCR-VL and uses SLANet_plus.
+    fake_now = {"t": 100.0}
+
+    def fake_monotonic():
+        val = fake_now["t"]
+        fake_now["t"] += 10.0  # jumps past 15s budget before first table
+        return val
+
+    paddle_calls = []
+    monkeypatch.setattr(server.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(
+        server,
+        "_extract_paddle_vl_table_colab",
+        lambda *_a, **_k: paddle_calls.append(1),
+    )
+    res = server.parse_page(server.ImageRequest(image_base64=b64))
+    assert paddle_calls == []
+    assert len(res["structured_tables"]) == 2
+    assert all(t["engine"] == "slanet_plus" for t in res["structured_tables"])
+    assert any("Hết ngân sách thời gian trang" in w for w in res["warnings"])
+
+    # 2. _run_paddle_vl_table raises TimeoutError if generation stopped near max_time without closing tag.
+    class _FakeTensor:
+        def __init__(self, shape=(1, 4)):
+            self.shape = shape
+
+        def is_floating_point(self):
+            return False
+
+        def to(self, *_args, **_kwargs):
+            return self
+
+        def __getitem__(self, item):
+            return _FakeTensor((1,)) if isinstance(item, slice) else self
+
+    class _FakeModel:
+        device = "cpu"
+        dtype = None
+
+        def generate(self, **kwargs):
+            assert kwargs.get("max_time") == 10.0
+            assert kwargs.get("max_new_tokens") == 1536
+            return [_FakeTensor((1, 8))]
+
+    class _FakeProcessor:
+        def apply_chat_template(self, _msgs, tokenize=False, add_generation_prompt=True):
+            return "<prompt>"
+
+        def __call__(self, **_kwargs):
+            return {"input_ids": _FakeTensor((1, 4))}
+
+        def decode(self, _ids, skip_special_tokens=False):
+            return "<otsl><fcel>A<fcel>B"  # truncated without </otsl>
+
+    class _CtxNoGrad:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *args):
+            return False
+
+    fake_torch = ModuleType("torch")
+    fake_torch.inference_mode = lambda: _CtxNoGrad()
+    fake_torch.cuda = SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(server, "_ensure_vram_budget", lambda **_k: [])
+    monkeypatch.setattr(server, "_get_paddle_vl", lambda: (_FakeModel(), _FakeProcessor()))
+
+    clock = iter([0.0, 10.0])
+    monkeypatch.setattr(server.time, "monotonic", lambda: next(clock))
+    with pytest.raises(TimeoutError, match="vượt giới hạn 10s/bảng"):
+        server._run_paddle_vl_table(sample_img, max_time=10.0)
+
+    # 3. _run_paddle_vl_table retries cleanly without max_time if model.generate raises TypeError.
+    seen_kwargs = []
+
+    class _NoMaxTimeModel:
+        device = "cpu"
+        dtype = None
+
+        def generate(self, **kwargs):
+            seen_kwargs.append(dict(kwargs))
+            if "max_time" in kwargs:
+                raise TypeError("unexpected keyword argument 'max_time'")
+            return [_FakeTensor((1, 8))]
+
+    class _ClosedProcessor(_FakeProcessor):
+        def decode(self, _ids, skip_special_tokens=False):
+            return "<otsl><fcel>A</otsl>"
+
+    monkeypatch.setattr(server, "_get_paddle_vl", lambda: (_NoMaxTimeModel(), _ClosedProcessor()))
+    clock2 = iter([0.0, 1.0])
+    monkeypatch.setattr(server.time, "monotonic", lambda: next(clock2))
+    assert server._run_paddle_vl_table(sample_img, max_time=10.0) == "<otsl><fcel>A</otsl>"
+    assert "max_time" in seen_kwargs[0]
+    assert "max_time" not in seen_kwargs[1]
+
+
+
 
 
 

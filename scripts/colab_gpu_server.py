@@ -36,8 +36,11 @@ PADDLE_VL_MODEL_ID = os.environ.get("COLAB_PADDLE_VL_MODEL", "PaddlePaddle/Paddl
 EMBED_MODEL_ID = os.environ.get("COLAB_EMBED_MODEL", "BAAI/bge-m3")
 RERANK_MODEL_ID = os.environ.get("COLAB_RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
 TABLE_ENGINE = os.environ.get("COLAB_TABLE_ENGINE", "paddleocr_vl").strip().lower() or "paddleocr_vl"
-PADDLE_VL_MAX_PIXELS = max(65536, int(os.environ.get("COLAB_PADDLE_VL_MAX_PIXELS", "1003520")))
-PADDLE_VL_MAX_SIDE = max(512, int(os.environ.get("COLAB_PADDLE_VL_MAX_SIDE", "1600")))
+PADDLE_VL_MAX_PIXELS = max(65536, int(os.environ.get("COLAB_PADDLE_VL_MAX_PIXELS", "600000")))
+PADDLE_VL_MAX_SIDE = max(512, int(os.environ.get("COLAB_PADDLE_VL_MAX_SIDE", "1280")))
+PADDLE_VL_MAX_TOKENS = max(256, int(os.environ.get("COLAB_PADDLE_VL_MAX_TOKENS", "1536")))
+PADDLE_VL_TABLE_TIMEOUT = max(10.0, float(os.environ.get("COLAB_PADDLE_VL_TABLE_TIMEOUT", "45")))
+PADDLE_VL_PAGE_BUDGET = max(15.0, float(os.environ.get("COLAB_PADDLE_VL_PAGE_BUDGET", "75")))
 OFFLOAD_IDLE_MODELS = os.environ.get("COLAB_OFFLOAD_IDLE_MODELS", "true").lower() in {"1", "true", "yes"}
 USE_4BIT = os.environ.get("COLAB_4BIT", "true").lower() in {"1", "true", "yes"}
 QA_4BIT = os.environ.get("COLAB_QA_4BIT", "true").lower() in {"1", "true", "yes"}
@@ -1131,6 +1134,44 @@ def _overlap_ratio(inner: list[float], outer: list[float]) -> float:
     return ((ix1 - ix0) * (iy1 - iy0)) / area
 
 
+def _dedupe_boxes(
+    boxes: list[list[float]],
+    *,
+    iou_threshold: float = 0.70,
+    containment_threshold: float = 0.85,
+) -> list[list[float]]:
+    valid: list[tuple[float, list[float]]] = []
+    for box in boxes:
+        if len(box) != 4:
+            continue
+        x0, y0, x1, y1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+        area = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+        if area <= 0.0:
+            continue
+        valid.append((area, [x0, y0, x1, y1]))
+    valid.sort(key=lambda item: item[0], reverse=True)
+    kept: list[tuple[float, list[float]]] = []
+    for area, box in valid:
+        duplicate = False
+        for k_area, k_box in kept:
+            ix0 = max(box[0], k_box[0])
+            iy0 = max(box[1], k_box[1])
+            ix1 = min(box[2], k_box[2])
+            iy1 = min(box[3], k_box[3])
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            inter = (ix1 - ix0) * (iy1 - iy0)
+            union = area + k_area - inter
+            iou = inter / union if union > 0.0 else 0.0
+            containment = inter / min(area, k_area)
+            if iou >= iou_threshold or containment >= containment_threshold:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append((area, box))
+    return [box for _, box in kept]
+
+
 _NON_TABLE_SPECIAL_TOKENS_RE = re.compile(
     r"<\|(?:im_start|im_end|endoftext|end|assistant|user|system)\|>"
     r"|<｜[^｜]+｜>"
@@ -1176,12 +1217,26 @@ def _clean_paddle_vl_output(raw: str) -> str:
     return _NON_TABLE_SPECIAL_TOKENS_RE.sub("", raw or "").strip()
 
 
-def _run_paddle_vl_table(image) -> str:
+def _run_paddle_vl_table(image, *, max_time: float | None = None) -> str:
     import torch
 
     _ensure_vram_budget(min_free_gb=5.0, keep={"paddle_vl", "doclayout", "vietocr"})
     resized = _resize_for_paddle_vl(image)
     model, processor = _get_paddle_vl()
+    max_new_tokens = max(
+        256, int(os.environ.get("COLAB_PADDLE_VL_MAX_TOKENS", str(PADDLE_VL_MAX_TOKENS)))
+    )
+    effective_max_time = (
+        max_time
+        if max_time is not None
+        else max(
+            0.0,
+            float(os.environ.get("COLAB_PADDLE_VL_TABLE_TIMEOUT", str(PADDLE_VL_TABLE_TIMEOUT))),
+        )
+    )
+    gen_kwargs: dict[str, Any] = {"max_new_tokens": max_new_tokens, "do_sample": False}
+    if effective_max_time > 0:
+        gen_kwargs["max_time"] = effective_max_time
     messages = [
         {
             "role": "user",
@@ -1215,24 +1270,46 @@ def _run_paddle_vl_table(image) -> str:
         moved_inputs = raw_inputs.to(model_device)
     else:
         moved_inputs = raw_inputs
-    try:
+
+    def _generate_table(inputs):
         try:
             with torch.inference_mode():
-                generated = model.generate(**moved_inputs, max_new_tokens=2048, do_sample=False)
+                return model.generate(**inputs, **gen_kwargs)
+        except TypeError as exc:
+            if "max_time" not in str(exc) or "max_time" not in gen_kwargs:
+                raise
+            fallback_kwargs = {k: v for k, v in gen_kwargs.items() if k != "max_time"}
+            with torch.inference_mode():
+                return model.generate(**inputs, **fallback_kwargs)
+
+    try:
+        started = time.monotonic()
+        try:
+            generated = _generate_table(moved_inputs)
         except RuntimeError as exc:
             if "out of memory" not in str(exc).lower():
                 raise
             _release_cuda_cache()
             _ensure_vram_budget(min_free_gb=999.0, keep={"paddle_vl"})
-            with torch.inference_mode():
-                generated = model.generate(**moved_inputs, max_new_tokens=2048, do_sample=False)
+            started = time.monotonic()
+            generated = _generate_table(moved_inputs)
+        elapsed = time.monotonic() - started
         prompt_len = moved_inputs["input_ids"].shape[1]
         trimmed = generated[0][prompt_len:]
         try:
             decoded = processor.decode(trimmed, skip_special_tokens=False)
         except TypeError:
             decoded = processor.decode(trimmed)
-        return _clean_paddle_vl_output(decoded)
+        cleaned = _clean_paddle_vl_output(decoded)
+        lowered = cleaned.lower()
+        if (
+            effective_max_time > 0
+            and elapsed >= effective_max_time * 0.98
+            and "</otsl>" not in lowered
+            and "</table>" not in lowered
+        ):
+            raise TimeoutError(f"vượt giới hạn {effective_max_time:.0f}s/bảng")
+        return cleaned
     finally:
         del raw_inputs, moved_inputs
         _release_cuda_cache()
@@ -1242,6 +1319,8 @@ def _extract_paddle_vl_table_colab(
     image,
     tbox: list[float],
     lines: list[dict[str, Any]],
+    *,
+    max_time: float | None = None,
 ) -> dict[str, Any] | None:
     tx0 = max(0, int(tbox[0]) - 4)
     ty0 = max(0, int(tbox[1]) - 4)
@@ -1250,7 +1329,11 @@ def _extract_paddle_vl_table_colab(
     if tx1 - tx0 < 20 or ty1 - ty0 < 20:
         return None
     crop = image.crop((tx0, ty0, tx1, ty1))
-    markup = _run_paddle_vl_table(crop)
+    markup = (
+        _run_paddle_vl_table(crop, max_time=max_time)
+        if max_time is not None
+        else _run_paddle_vl_table(crop)
+    )
     parse_table_markup, align_cells_to_lines = _get_table_parser_funcs()
     cells = parse_table_markup(markup)
     if not cells:
@@ -1402,6 +1485,7 @@ def parse_page(req: ImageRequest) -> dict[str, Any]:
     chart_boxes: list[list[float]] = []
 
     with _GPU_LOCK:
+        page_started = time.monotonic()
         try:
             try:
                 doclayout = _get_doclayout()
@@ -1424,6 +1508,8 @@ def parse_page(req: ImageRequest) -> dict[str, Any]:
                             table_boxes.append(coords)
                         elif label == "figure" or int(cls_id) == 3:
                             chart_boxes.append(coords)
+                table_boxes = _dedupe_boxes(table_boxes)
+                chart_boxes = _dedupe_boxes(chart_boxes)
             except (ImportError, RuntimeError, ValueError, OSError, AttributeError, IndexError, TypeError) as exc:
                 warnings.append(f"DocLayout-YOLO chưa khả dụng: {exc}")
 
@@ -1502,27 +1588,49 @@ def parse_page(req: ImageRequest) -> dict[str, Any]:
                 active_table_engine = (
                     os.environ.get("COLAB_TABLE_ENGINE", TABLE_ENGINE).strip().lower() or TABLE_ENGINE
                 )
+                page_budget = max(
+                    15.0,
+                    float(os.environ.get("COLAB_PADDLE_VL_PAGE_BUDGET", str(PADDLE_VL_PAGE_BUDGET))),
+                )
+                table_timeout = max(
+                    10.0,
+                    float(
+                        os.environ.get("COLAB_PADDLE_VL_TABLE_TIMEOUT", str(PADDLE_VL_TABLE_TIMEOUT))
+                    ),
+                )
                 for tbox in table_boxes[:20]:
                     extracted_table: dict[str, Any] | None = None
                     if active_table_engine == "paddleocr_vl":
-                        try:
-                            extracted_table = _extract_paddle_vl_table_colab(image, tbox, lines)
-                            if extracted_table is None:
-                                warnings.append(
-                                    "PaddleOCR-VL-1.8 không tách được ô từ vùng bảng; fallback sang SLANet_plus."
-                                )
-                        except (
-                            ImportError,
-                            RuntimeError,
-                            ValueError,
-                            OSError,
-                            AttributeError,
-                            IndexError,
-                            TypeError,
-                        ) as exc:
+                        remaining = page_budget - (time.monotonic() - page_started)
+                        if remaining < 8.0:
                             warnings.append(
-                                f"PaddleOCR-VL-1.8 thất bại trên Colab ({exc}); fallback sang SLANet_plus."
+                                "Hết ngân sách thời gian trang cho PaddleOCR-VL-1.8; "
+                                "fallback sang SLANet_plus để tránh timeout tunnel."
                             )
+                        else:
+                            try:
+                                extracted_table = _extract_paddle_vl_table_colab(
+                                    image,
+                                    tbox,
+                                    lines,
+                                    max_time=min(table_timeout, remaining),
+                                )
+                                if extracted_table is None:
+                                    warnings.append(
+                                        "PaddleOCR-VL-1.8 không tách được ô từ vùng bảng; fallback sang SLANet_plus."
+                                    )
+                            except (
+                                ImportError,
+                                RuntimeError,
+                                ValueError,
+                                OSError,
+                                AttributeError,
+                                IndexError,
+                                TypeError,
+                            ) as exc:
+                                warnings.append(
+                                    f"PaddleOCR-VL-1.8 thất bại trên Colab ({exc}); fallback sang SLANet_plus."
+                                )
                     if extracted_table is None:
                         try:
                             extracted_table = _extract_slanet_table_colab(

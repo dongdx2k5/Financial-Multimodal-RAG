@@ -228,6 +228,44 @@ class DocumentLoader:
             warnings.append(f"Bỏ qua {skipped} vùng chữ OCR có tọa độ ngoài trang hoặc không hợp lệ.")
         return spans
 
+    @staticmethod
+    def _dedupe_boxes(
+        boxes: list[list[float]],
+        *,
+        iou_threshold: float = 0.70,
+        containment_threshold: float = 0.85,
+    ) -> list[list[float]]:
+        valid: list[tuple[float, list[float]]] = []
+        for box in boxes:
+            if len(box) != 4:
+                continue
+            x0, y0, x1, y1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+            area = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+            if area <= 0.0:
+                continue
+            valid.append((area, [x0, y0, x1, y1]))
+        valid.sort(key=lambda item: item[0], reverse=True)
+        kept: list[tuple[float, list[float]]] = []
+        for area, box in valid:
+            duplicate = False
+            for k_area, k_box in kept:
+                ix0 = max(box[0], k_box[0])
+                iy0 = max(box[1], k_box[1])
+                ix1 = min(box[2], k_box[2])
+                iy1 = min(box[3], k_box[3])
+                if ix1 <= ix0 or iy1 <= iy0:
+                    continue
+                inter = (ix1 - ix0) * (iy1 - iy0)
+                union = area + k_area - inter
+                iou = inter / union if union > 0.0 else 0.0
+                containment = inter / min(area, k_area)
+                if iou >= iou_threshold or containment >= containment_threshold:
+                    duplicate = True
+                    break
+            if not duplicate:
+                kept.append((area, box))
+        return [box for _, box in kept]
+
     @classmethod
     def _decode_colab_page_payload(
         cls, page, payload: dict, scale: float, origin: tuple[int, int]
@@ -245,6 +283,7 @@ class DocumentLoader:
                 skipped_regions += 1
                 continue
             table_bboxes.append(pdf_box)
+        table_bboxes = cls._dedupe_boxes(table_bboxes)
 
         chart_bboxes = []
         for box in payload.get("charts", []):
@@ -255,6 +294,7 @@ class DocumentLoader:
                 skipped_regions += 1
                 continue
             chart_bboxes.append(pdf_box)
+        chart_bboxes = cls._dedupe_boxes(chart_bboxes)
 
         structured_tables = []
         for tbl in payload.get("structured_tables", []):
