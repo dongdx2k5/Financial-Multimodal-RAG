@@ -1825,6 +1825,95 @@ def test_colab_paddle_vl_time_budget_and_truncated_stop_fallback(monkeypatch):
     assert "max_time" not in seen_kwargs[1]
 
 
+def test_colab_rapidocr_empty_output_resets_and_parse_page_falls_back(monkeypatch):
+    import base64
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import numpy as np
+
+    from scripts import colab_gpu_server as server
+
+    noisy_arr = np.zeros((100, 100, 3), dtype=np.uint8)
+    noisy_arr[:, 50:, :] = 255  # high contrast so std >> 5.0
+
+    # 1. _run_rapidocr_det_boxes resets _STATE["ocr"] and retries on CPU when non-blank page returns [].
+    det_calls = []
+
+    def _get_ocr_det(*, force_cpu=False):
+        det_calls.append(force_cpu)
+        if not force_cpu:
+            return lambda _bgr, **_kw: SimpleNamespace(boxes=[])
+        return lambda _bgr, **_kw: SimpleNamespace(boxes=[[[10, 10], [80, 10], [80, 30], [10, 30]]])
+
+    monkeypatch.setitem(server._STATE, "ocr", object())
+    monkeypatch.setattr(server, "_get_rapidocr", _get_ocr_det)
+    boxes = server._run_rapidocr_det_boxes(noisy_arr)
+    assert boxes == [[10.0, 10.0, 80.0, 30.0]]
+    assert det_calls == [False, True]
+
+    # 2. _run_rapidocr_lines resets _STATE["ocr"] and retries on CPU when non-blank page returns [].
+    line_calls = []
+
+    def _get_ocr_lines(*, force_cpu=False):
+        line_calls.append(force_cpu)
+        if not force_cpu:
+            return lambda _bgr: SimpleNamespace(boxes=[], txts=[], scores=[])
+        return lambda _bgr: SimpleNamespace(
+            boxes=[[[10, 10], [80, 10], [80, 30], [10, 30]]],
+            txts=["Tổng tài sản"],
+            scores=[0.99],
+        )
+
+    monkeypatch.setitem(server._STATE, "ocr", object())
+    monkeypatch.setattr(server, "_get_rapidocr", _get_ocr_lines)
+    lines = server._run_rapidocr_lines(noisy_arr)
+    assert len(lines) == 1 and lines[0]["text"] == "Tổng tài sản"
+    assert line_calls == [False, True]
+
+    # 3. parse_page falls back to _run_rapidocr_lines when _run_rapidocr_det_boxes returns [].
+    class _FakePILImage:
+        width = 100
+        height = 100
+
+        def convert(self, _mode):
+            return self
+
+        def crop(self, _box):
+            return self
+
+        def __array__(self, dtype=None):
+            return noisy_arr.astype(dtype) if dtype else noisy_arr
+
+    if "PIL" not in sys.modules:
+        fake_pil = ModuleType("PIL")
+        fake_image_mod = ModuleType("PIL.Image")
+        fake_image_mod.open = lambda _bio: _FakePILImage()
+        fake_pil.Image = fake_image_mod
+        monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+        monkeypatch.setitem(sys.modules, "PIL.Image", fake_image_mod)
+        b64 = base64.b64encode(b"fake-jpg").decode("ascii")
+    else:
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.fromarray(noisy_arr).save(buf, format="JPEG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    monkeypatch.setattr(server, "_get_doclayout", lambda: (_ for _ in ()).throw(RuntimeError("skip")))
+    monkeypatch.setattr(server, "_get_vietocr", lambda: SimpleNamespace(predict_batch=lambda c: ["Tổng tài sản" for _ in c]))
+    monkeypatch.setattr(server, "_run_rapidocr_det_boxes", lambda _img: [])
+    monkeypatch.setattr(
+        server,
+        "_run_rapidocr_lines",
+        lambda _img: [{"text": "fallback", "bbox": [10, 10, 80, 30], "confidence": 0.9}],
+    )
+    res = server.parse_page(server.ImageRequest(image_base64=b64))
+    assert len(res["lines"]) == 1
+    assert res["lines"][0]["text"] == "Tổng tài sản"
+    assert res["ocr_engine"] == "vietocr+rapidocr"
+
+
 
 
 

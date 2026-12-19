@@ -136,3 +136,36 @@ def test_native_table_chunks_keep_existing_extraction_and_now_have_bbox():
     chunk = Chunker().split(document)[0]
     assert chunk.bbox == [10, 20, 200, 100]
     assert FinancialFactExtractor().extract(chunk)[0].value == 123
+
+
+def test_page_needs_ocr_detects_tiled_scan_with_watermark_and_ignores_small_logos():
+    watermark = (
+        "Văn bản được tải lên hệ thống eoffice.bsr.com.vn. "
+        "Với số định danh: 456/KHA-VPHĐQT/2026"
+    )
+    assert 30 <= len(watermark) < 500
+    strip_pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 20, 20), 0)
+    strip_pix.clear_with(240)
+    strip_bytes = strip_pix.tobytes("png")
+
+    with pymupdf.open() as pdf:
+        # Page 1: 30 horizontal strips (~3% area each, ~90% total union area) + 87-char watermark.
+        tiled = pdf.new_page(width=600, height=800)
+        tiled.insert_text((20, 790), watermark, fontsize=8)
+        for i in range(30):
+            y0 = 10 + i * 24
+            tiled.insert_image(pymupdf.Rect(10, y0, 590, y0 + 24), stream=strip_bytes)
+        assert DocumentLoader._page_needs_ocr(tiled, tiled.get_text("text", sort=True)) is True
+
+        # Page 2: 20 stacked identical small logos (~4% union area) + short text -> must stay False.
+        logos = pdf.new_page(width=600, height=800)
+        logos.insert_text((20, 790), watermark, fontsize=8)
+        for _ in range(20):
+            logos.insert_image(pymupdf.Rect(20, 20, 180, 140), stream=strip_bytes)
+        assert DocumentLoader._page_needs_ocr(logos, logos.get_text("text", sort=True)) is False
+
+        # Page 3: Long native text even with large image -> False.
+        native = pdf.new_page(width=600, height=800)
+        native.insert_image(pymupdf.Rect(0, 0, 600, 800), stream=strip_bytes)
+        long_text = "Báo cáo tài chính hợp nhất giữa niên độ. " * 20
+        assert DocumentLoader._page_needs_ocr(native, long_text) is False

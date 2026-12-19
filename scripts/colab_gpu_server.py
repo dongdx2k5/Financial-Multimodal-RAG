@@ -724,8 +724,15 @@ def _run_rapidocr_det_boxes(image) -> list[list[float]] | None:
     """Run RapidOCR text detection only, skipping redundant PP-OCR recognition."""
     import numpy as np
 
+    def _extract_boxes(res) -> list[list[float]]:
+        raw_boxes = res[0] if isinstance(res, tuple) else getattr(res, "boxes", None)
+        if raw_boxes is None:
+            return []
+        return [_box_xyxy(box) for box in raw_boxes]
+
     bgr = np.asarray(image)[:, :, ::-1]
     ocr = _get_rapidocr()
+    retried_cpu = False
     try:
         result = ocr(bgr, use_det=True, use_cls=False, use_rec=False)
     except TypeError:
@@ -734,18 +741,24 @@ def _run_rapidocr_det_boxes(image) -> list[list[float]] | None:
         logging.getLogger(__name__).warning("RapidOCR det fallback to CPU (%s)", exc)
         _STATE["ocr"] = None
         ocr = _get_rapidocr(force_cpu=True)
+        retried_cpu = True
         try:
             result = ocr(bgr, use_det=True, use_cls=False, use_rec=False)
         except TypeError:
             return None
-    raw_boxes = None
-    if isinstance(result, tuple):
-        raw_boxes = result[0]
-    else:
-        raw_boxes = getattr(result, "boxes", None)
-    if raw_boxes is None:
-        return []
-    return [_box_xyxy(box) for box in raw_boxes]
+    boxes = _extract_boxes(result)
+    if not boxes and not retried_cpu and float(bgr.std()) >= 5.0:
+        logging.getLogger(__name__).warning(
+            "RapidOCR det returned 0 boxes on non-blank page; resetting RapidOCR on CPU."
+        )
+        _STATE["ocr"] = None
+        ocr = _get_rapidocr(force_cpu=True)
+        try:
+            result = ocr(bgr, use_det=True, use_cls=False, use_rec=False)
+            boxes = _extract_boxes(result)
+        except TypeError:
+            return None
+    return boxes
 
 
 def _predict_vietocr_batch(predictor, crops: list[Any], batch_size: int = VIETOCR_BATCH_SIZE) -> list[str]:
@@ -773,44 +786,57 @@ def _predict_vietocr_batch(predictor, crops: list[Any], batch_size: int = VIETOC
 def _run_rapidocr_lines(image) -> list[dict[str, Any]]:
     import numpy as np
 
+    def _extract_lines(res) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if isinstance(res, tuple):
+            raw_items = res[0] if res[0] is not None else []
+            for item in raw_items:
+                if len(item) >= 3:
+                    out.append(
+                        {
+                            "text": str(item[1]),
+                            "bbox": np.asarray(item[0], dtype=float).tolist(),
+                            "confidence": float(item[2]) if item[2] is not None else None,
+                        }
+                    )
+            return out
+        boxes = getattr(res, "boxes", None)
+        txts = getattr(res, "txts", None)
+        scores = getattr(res, "scores", None)
+        for box, txt, score in zip(
+            [] if boxes is None else list(boxes),
+            [] if txts is None else list(txts),
+            [] if scores is None else list(scores),
+            strict=False,
+        ):
+            out.append(
+                {
+                    "text": str(txt),
+                    "bbox": np.asarray(box, dtype=float).tolist(),
+                    "confidence": float(score) if score is not None else None,
+                }
+            )
+        return out
+
     bgr = np.asarray(image)[:, :, ::-1]
     ocr = _get_rapidocr()
+    retried_cpu = False
     try:
         result = ocr(bgr)
     except (RuntimeError, OSError, ValueError, TypeError, AttributeError) as exc:
         logging.getLogger(__name__).warning("RapidOCR lines fallback to CPU (%s)", exc)
         _STATE["ocr"] = None
         ocr = _get_rapidocr(force_cpu=True)
+        retried_cpu = True
         result = ocr(bgr)
-    lines: list[dict[str, Any]] = []
-    if isinstance(result, tuple):
-        raw_items = result[0] if result[0] is not None else []
-        for item in raw_items:
-            if len(item) >= 3:
-                lines.append(
-                    {
-                        "text": str(item[1]),
-                        "bbox": np.asarray(item[0], dtype=float).tolist(),
-                        "confidence": float(item[2]) if item[2] is not None else None,
-                    }
-                )
-        return lines
-    boxes = getattr(result, "boxes", None)
-    txts = getattr(result, "txts", None)
-    scores = getattr(result, "scores", None)
-    for box, txt, score in zip(
-        [] if boxes is None else list(boxes),
-        [] if txts is None else list(txts),
-        [] if scores is None else list(scores),
-        strict=False,
-    ):
-        lines.append(
-            {
-                "text": str(txt),
-                "bbox": np.asarray(box, dtype=float).tolist(),
-                "confidence": float(score) if score is not None else None,
-            }
+    lines = _extract_lines(result)
+    if not lines and not retried_cpu and float(bgr.std()) >= 5.0:
+        logging.getLogger(__name__).warning(
+            "RapidOCR lines returned 0 items on non-blank page; resetting RapidOCR on CPU."
         )
+        _STATE["ocr"] = None
+        ocr = _get_rapidocr(force_cpu=True)
+        lines = _extract_lines(ocr(bgr))
     return lines
 
 
@@ -1522,7 +1548,7 @@ def parse_page(req: ImageRequest) -> dict[str, Any]:
                 warnings.append(f"VietOCR GPU fallback sang RapidOCR: {exc}")
 
             det_boxes = _run_rapidocr_det_boxes(image) if predictor is not None else None
-            if predictor is not None and det_boxes is not None:
+            if predictor is not None and det_boxes:
                 crops: list[Any] = []
                 crop_indices: list[int] = []
                 for idx, xyxy in enumerate(det_boxes):

@@ -3,6 +3,7 @@ import json
 import re
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -85,7 +86,7 @@ class DocumentLoader:
             return [str(p), stat.st_size, stat.st_mtime_ns]
 
         config = [
-            "v7-otsl-table",
+            "v8-tiled-ocr-detect",
             self.ocr_enabled,
             self.ocr_language,
             self.ocr_backend,
@@ -145,11 +146,37 @@ class DocumentLoader:
         return attempted_colab, use_colab_page_pipeline, dpi
 
     @staticmethod
+    def _image_union_area(page) -> float:
+        page_rect = page.rect
+        rects = []
+        for item in page.get_image_info():
+            rect = pymupdf.Rect(item["bbox"]) & page_rect
+            if not rect.is_empty and rect.get_area() > 0:
+                rects.append(rect)
+        if not rects:
+            return 0.0
+        xs = sorted({r.x0 for r in rects} | {r.x1 for r in rects})
+        total = 0.0
+        for x0, x1 in pairwise(xs):
+            dx = x1 - x0
+            if dx <= 0:
+                continue
+            ys = sorted((r.y0, r.y1) for r in rects if r.x0 <= x0 and r.x1 >= x1)
+            if not ys:
+                continue
+            cur0, cur1 = ys[0]
+            for y0, y1 in ys[1:]:
+                if y0 <= cur1:
+                    cur1 = max(cur1, y1)
+                else:
+                    total += dx * (cur1 - cur0)
+                    cur0, cur1 = y0, y1
+            total += dx * (cur1 - cur0)
+        return total
+
+    @staticmethod
     def _page_needs_ocr(page, native_text: str) -> bool:
-        image_area = max(
-            (pymupdf.Rect(item["bbox"]).get_area() for item in page.get_image_info()),
-            default=0,
-        )
+        image_area = DocumentLoader._image_union_area(page)
         stripped = native_text.strip()
         return len(stripped) < 30 or (
             len(stripped) < 500 and image_area > page.rect.get_area() * 0.65
