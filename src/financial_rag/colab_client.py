@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 from threading import Lock
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
+
+logger = logging.getLogger(__name__)
 
 
 class ColabGPUError(RuntimeError):
@@ -198,6 +201,48 @@ def _expand_computed_number_variants(computed_numbers: set[str] | None) -> set[s
     return allowed
 
 
+_THOUSANDS_DOT_RE = re.compile(r"^\d{1,3}(?:\.\d{3}){2,}$")
+_THOUSANDS_COMMA_RE = re.compile(r"^\d{1,3}(?:,\d{3}){2,}$")
+
+
+def _expand_source_number_variants(source: str) -> set[str]:
+    """Extract numeric tokens from source plus unambiguous date and multi-group thousand variants."""
+    allowed = set(re.findall(r"(?<!\w)\d+(?:[.,]\d+)*(?!\w)", source))
+    # ISO dates (YYYY-MM-DD) -> allow DD.MM.YYYY, D.M.YYYY, and unpadded D / M parts.
+    for match in re.finditer(r"\b(\d{4})-(\d{2})-(\d{2})\b", source):
+        yyyy, mm, dd = match.group(1), match.group(2), match.group(3)
+        d_int, m_int = int(dd), int(mm)
+        if 1 <= m_int <= 12 and 1 <= d_int <= 31:
+            allowed.update(
+                {
+                    f"{dd}.{mm}.{yyyy}",
+                    f"{d_int}.{m_int}.{yyyy}",
+                    str(d_int),
+                    str(m_int),
+                }
+            )
+    # Reverse: DD/MM/YYYY or DD.MM.YYYY -> allow DD.MM.YYYY, D.M.YYYY, and unpadded D / M parts.
+    for match in re.finditer(r"\b(\d{1,2})[/.](\d{1,2})[/.](\d{4})\b", source):
+        dd, mm, yyyy = match.group(1), match.group(2), match.group(3)
+        d_int, m_int = int(dd), int(mm)
+        if 1 <= m_int <= 12 and 1 <= d_int <= 31:
+            allowed.update(
+                {
+                    f"{d_int:02d}.{m_int:02d}.{yyyy}",
+                    f"{d_int}.{m_int}.{yyyy}",
+                    str(d_int),
+                    str(m_int),
+                }
+            )
+    # Strict multi-group thousand-grouped integers (>= 1,000,000): allow dot <-> comma swap only.
+    for tok in list(allowed):
+        if _THOUSANDS_DOT_RE.fullmatch(tok):
+            allowed.add(tok.replace(".", ","))
+        elif _THOUSANDS_COMMA_RE.fullmatch(tok):
+            allowed.add(tok.replace(",", "."))
+    return allowed
+
+
 def validate_output(
     output: str,
     evidence: list,
@@ -246,8 +291,14 @@ def validate_output(
         values = re.findall(r"(?<!\w)\d+(?:[.,]\d+)*(?!\w)", prose)
         if values:
             source = " ".join(evidence[n - 1].text for n in refs)
-            allowed = set(re.findall(r"(?<!\w)\d+(?:[.,]\d+)*(?!\w)", source)) | computed_allowed
-            if any(value not in allowed for value in values):
+            allowed = _expand_source_number_variants(source) | computed_allowed
+            mismatched = [value for value in values if value not in allowed]
+            if mismatched:
+                logger.warning(
+                    "Colab output rejected due to mismatched numeric tokens %s against refs %s",
+                    mismatched,
+                    refs,
+                )
                 return "Phản hồi Colab nêu số không đối chiếu được với nguồn được dẫn; đang trả bằng chứng gốc."
     return None
 

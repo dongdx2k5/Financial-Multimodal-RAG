@@ -218,3 +218,88 @@ def test_multi_metric_lookup_and_time_phrase():
     assert "2.700 VND" in multi.answer and "[1]" in multi.answer
     assert "1.850 VND" in multi.answer and "[2]" in multi.answer
     assert len(multi.evidence) == 2
+
+
+def _build_standard_service(standard: str, ticker: str, items: list[tuple[str, str, str, int, str]]):
+    graph = nx.MultiDiGraph()
+    graph.add_node(
+        "report",
+        kind="Report",
+        ticker=ticker,
+        accounting_standard=standard,
+        scope="consolidated",
+    )
+    chunks = []
+    for statement, code, metric, value, raw_value in items:
+        chunk = Chunk(
+            id=f"c-{statement}-{code}",
+            document_id="report",
+            source="report.pdf",
+            page=8,
+            text=f"{metric} (mã {code}): 2026-06-30: {raw_value} VND",
+            financial_rows=[{"value": value}],
+        )
+        fact = FinancialFact(
+            id=f"f-{statement}-{code}",
+            metric=metric,
+            value=value,
+            raw_value=raw_value,
+            unit="VND",
+            period=2026,
+            chunk_id=chunk.id,
+            source="report.pdf",
+            page=8,
+            confidence=0.9,
+            document_id="report",
+            period_label="2026-06-30",
+            period_kind="instant",
+            scope="consolidated",
+            metric_code=code,
+            statement=statement,
+        )
+        graph.add_node(fact.id, kind="Fact", **fact.model_dump(exclude={"id"}))
+        chunks.append(chunk)
+    return SimpleNamespace(graph=_wrap_graph(graph), retriever=SimpleNamespace(chunks=chunks))
+
+
+def test_long_term_financial_investments_tt99_and_tt200():
+    tt99_svc = _build_standard_service(
+        "tt99",
+        "DGW",
+        [
+            ("balance", "260", "Đầu tư tài chính dài hạn", 36259250864, "36.259.250.864"),
+            ("balance", "130", "Phải thu ngắn hạn", 1200000, "1.200.000"),
+            ("balance", "220", "Tài sản cố định", 5500000, "5.500.000"),
+            ("balance", "240", "Bất động sản đầu tư", 2000000, "2.000.000"),
+            ("balance", "270", "Tài sản dài hạn khác", 3000000, "3.000.000"),
+            ("balance", "310", "Nợ ngắn hạn", 4000000, "4.000.000"),
+            ("balance", "330", "Nợ dài hạn", 1000000, "1.000.000"),
+            ("income", "21", "Lãi/lỗ bán, thanh lý BĐSĐT", 500000, "500.000"),
+        ],
+    )
+    ans = factual_answer(tt99_svc, "đầu tư tài chính dài hạn của DGW là bao nhiêu", "report")
+    assert ans is not None and ans.mode == "structured"
+    assert "36.259.250.864 VND" in ans.answer
+    assert "[1]" in ans.answer
+
+    for q, expected in [
+        ("phải thu ngắn hạn của DGW là bao nhiêu", "1.200.000 VND"),
+        ("tài sản cố định của DGW là bao nhiêu", "5.500.000 VND"),
+        ("bất động sản đầu tư của DGW là bao nhiêu", "2.000.000 VND"),
+        ("tài sản dài hạn khác của DGW là bao nhiêu", "3.000.000 VND"),
+        ("nợ ngắn hạn của DGW là bao nhiêu", "4.000.000 VND"),
+        ("nợ dài hạn của DGW là bao nhiêu", "1.000.000 VND"),
+        ("lãi/lỗ bán, thanh lý bất động sản đầu tư của DGW là bao nhiêu", "500.000 VND"),
+    ]:
+        res = factual_answer(tt99_svc, q, "report")
+        assert res is not None and res.mode == "structured", q
+        assert expected in res.answer, (q, res.answer)
+
+    tt200_svc = _build_standard_service(
+        "tt200",
+        "ABC",
+        [("balance", "250", "Đầu tư tài chính dài hạn", 987654321, "987.654.321")],
+    )
+    ans_200 = factual_answer(tt200_svc, "đầu tư tài chính dài hạn của ABC là bao nhiêu", "report")
+    assert ans_200 is not None and ans_200.mode == "structured"
+    assert "987.654.321 VND" in ans_200.answer

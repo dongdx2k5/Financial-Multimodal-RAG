@@ -1914,6 +1914,109 @@ def test_colab_rapidocr_empty_output_resets_and_parse_page_falls_back(monkeypatc
     assert res["ocr_engine"] == "vietocr+rapidocr"
 
 
+def test_validate_output_accepts_equivalent_dates_and_thousands_but_rejects_rounding():
+    evidence = [
+        Evidence(
+            chunk_id="c1",
+            source="dgw.pdf",
+            page=8,
+            text="Đầu tư tài chính dài hạn (mã 260): 2026-06-30: 36.259.250.864 VND",
+            score=1.0,
+        )
+    ]
+    assert validate_output("Tại ngày 30.06.2026 là 36.259.250.864 VND [1].", evidence) is None
+    assert validate_output("Tại ngày 30/6/2026 là 36,259,250,864 VND [1].", evidence) is None
+    assert validate_output("Tại ngày 30/06/2026 là 36.259.250.864 VND [1].", evidence) is None
+    assert validate_output("Khoản này khoảng 36,26 tỷ VND [1].", evidence) is not None
+    assert validate_output("Khoản này khoảng 36.3 tỷ VND [1].", evidence) is not None
+    assert validate_output("Giá trị là 999 VND [1].", evidence) is not None
+
+
+def test_service_ask_retries_on_number_mismatch_and_reports_rerank_error(tmp_path, monkeypatch):
+    synth_calls = []
+
+    def fake_post_json(_settings, path, payload, timeout=None):
+        if path == "/v1/rerank":
+            raise ColabGPUError("HTTP 500: CUDA out of memory")
+        if path == "/v1/qa/parse_intent":
+            return {"statement": None, "metric_code": None}
+        if path == "/v1/qa/synthesize":
+            synth_calls.append(payload["question"])
+            if len(synth_calls) == 1:
+                return {
+                    "answer": "Tình hình đầu tư đạt khoảng 36,26 tỷ VND [1].",
+                    "model": "Qwen2.5-7B-Instruct",
+                    "elapsed_seconds": 0.2,
+                }
+            return {
+                "answer": "Đầu tư tài chính dài hạn đạt 36.259.250.864 VND tại 2026-06-30 [1].",
+                "model": "Qwen2.5-7B-Instruct",
+                "elapsed_seconds": 0.3,
+            }
+        raise AssertionError(f"Unexpected path: {path}")
+
+    monkeypatch.setattr(colab_client, "_post_json", fake_post_json)
+    svc = FinancialRAGService(
+        Settings(
+            _env_file=None,
+            data_dir=tmp_path / "data",
+            colab_gpu_url="https://demo.trycloudflare.com",
+            colab_rerank_enabled=True,
+        )
+    )
+    path = tmp_path / "report.txt"
+    path.write_text(
+        "Đầu tư tài chính dài hạn tại ngày 2026-06-30 đạt 36.259.250.864 VND.",
+        encoding="utf-8",
+    )
+    doc = svc.ingest(path, ticker="DGW", year=2026)
+    res = svc.ask(
+        "Tình hình đầu tư tài chính dài hạn ra sao?",
+        document_id=doc["document_id"],
+        use_llm=True,
+    )
+    assert len(synth_calls) == 2
+    assert "NGUYÊN VĂN" in synth_calls[1]
+    assert res.mode == "llm"
+    assert res.answer_status == "answered"
+    assert "36.259.250.864" in res.answer
+    assert any("CUDA out of memory" in w for w in res.warnings)
+
+
+def test_colab_reranker_recovers_from_cuda_oom(monkeypatch):
+    import sys
+    from pathlib import Path
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import colab_gpu_server as server
+
+    calls = []
+    evicted = []
+
+    class _FlakyReranker:
+        def predict(self, pairs, batch_size=16):
+            calls.append((batch_size, len(pairs[0][1])))
+            if batch_size == 16:
+                raise RuntimeError("CUDA out of memory. Tried to allocate 256.00 MiB")
+            return [0.2, 0.9]
+
+    monkeypatch.setattr(server, "_get_reranker", lambda: _FlakyReranker())
+    monkeypatch.setattr(server, "_release_cuda_cache", lambda: None)
+    monkeypatch.setattr(
+        server,
+        "_ensure_vram_budget",
+        lambda min_free_gb=3.5, keep=None: evicted.append((min_free_gb, keep)) or ["qa_llm"],
+    )
+    res = server.rerank(
+        server.RerankRequest(query="q", passages=["a" * 3000, "b" * 100], top_n=2)
+    )
+    assert calls == [(16, 1500), (4, 1500)]
+    assert evicted and evicted[0][1] == {"reranker"}
+    assert res["ranked_indices"] == [1, 0]
+
+
 
 
 

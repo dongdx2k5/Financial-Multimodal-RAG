@@ -1,10 +1,13 @@
 import json
+import logging
 import re
 import shutil
 from decimal import Decimal
 from pathlib import Path
 from threading import RLock
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from .calculator import calculate, evaluate_formula
 from .config import Settings
@@ -829,9 +832,10 @@ class FinancialRAGService:
                         [item.text for item in evidence],
                         top_n=target_k,
                     )
-                except ColabGPUError:
+                except ColabGPUError as exc:
+                    logger.warning("Colab reranker failed; falling back to local hybrid ranking: %s", exc)
                     warnings.append(
-                        "Reranker trên Colab tạm lỗi hoặc bận; đã dùng xếp hạng hybrid cục bộ."
+                        f"Reranker trên Colab tạm lỗi hoặc bận ({str(exc)[:140]}); đã dùng xếp hạng hybrid cục bộ."
                     )
                     ranked = []
                 if ranked:
@@ -1052,22 +1056,36 @@ class FinancialRAGService:
                 validation_err = colab_client.validate_output(synth_answer, evidence, question)
                 if (
                     validation_err
-                    and "thiếu trích dẫn hợp lệ" in validation_err
                     and synth_answer.strip()
-                ):
-                    repair_question = (
-                        f"{question}\n"
-                        "(Yêu cầu bắt buộc: chỉ giữ các ý khớp bằng chứng và gắn mã [1], [2]... "
-                        "vào cuối mỗi dòng.)"
+                    and (
+                        "thiếu trích dẫn hợp lệ" in validation_err
+                        or "nêu số không đối chiếu được" in validation_err
                     )
+                ):
+                    if "nêu số không đối chiếu được" in validation_err:
+                        repair_question = (
+                            f"{question}\n"
+                            "(Yêu cầu bắt buộc: sao chép NGUYÊN VĂN mọi con số, dấu chấm/phẩy và ngày "
+                            "từ đoạn Bằng chứng; KHÔNG làm tròn, KHÔNG quy đổi đơn vị, KHÔNG thêm số mới "
+                            "và gắn đúng mã [1], [2]... vào cuối mỗi dòng.)"
+                        )
+                    else:
+                        repair_question = (
+                            f"{question}\n"
+                            "(Yêu cầu bắt buộc: chỉ giữ các ý khớp bằng chứng và gắn mã [1], [2]... "
+                            "vào cuối mỗi dòng.)"
+                        )
                     retry_answer, retry_model, retry_elapsed = colab_client.synthesize(
                         self.settings, repair_question, evidence_text
                     )
-                    if colab_client.validate_output(retry_answer, evidence, question) is None:
+                    retry_err = colab_client.validate_output(retry_answer, evidence, question)
+                    if retry_err is None:
                         synth_answer = retry_answer
                         model_name = retry_model or model_name
                         elapsed = (elapsed or 0.0) + (retry_elapsed or 0.0)
                         validation_err = None
+                    else:
+                        validation_err = retry_err
                 if validation_err is None:
                     return AskResponse(
                         answer=synth_answer,

@@ -1115,11 +1115,25 @@ def rerank(req: RerankRequest) -> dict[str, Any]:
     with _GPU_LOCK:
         try:
             model = _get_reranker()
-            pairs = [(req.query, passage) for passage in req.passages]
+            pairs = [(req.query, passage[:1500]) for passage in req.passages]
+
+            def _predict(batch_size: int):
+                try:
+                    return model.predict(pairs, batch_size=batch_size)
+                except TypeError:
+                    return model.predict(pairs)
+
             try:
-                raw_scores = model.predict(pairs, batch_size=16)
-            except TypeError:
-                raw_scores = model.predict(pairs)
+                raw_scores = _predict(16)
+            except RuntimeError as exc:
+                if "out of memory" not in str(exc).lower():
+                    raise
+                logging.getLogger(__name__).warning(
+                    "Colab reranker CUDA OOM; evicting idle models and retrying with batch_size=4"
+                )
+                _release_cuda_cache()
+                _ensure_vram_budget(min_free_gb=999.0, keep={"reranker"})
+                raw_scores = _predict(4)
             raw_list = raw_scores.tolist() if hasattr(raw_scores, "tolist") else list(raw_scores)
             scores = [float(s) for s in raw_list]
             if len(scores) != len(req.passages):
@@ -1127,6 +1141,9 @@ def rerank(req: RerankRequest) -> dict[str, Any]:
             ranked = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
             if req.top_n is not None and req.top_n >= 0:
                 ranked = ranked[: req.top_n]
+        except Exception as exc:
+            logging.getLogger(__name__).exception("Colab rerank failed")
+            raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
         finally:
             _release_cuda_cache()
     return {"scores": scores, "ranked_indices": ranked, "model": active_model}

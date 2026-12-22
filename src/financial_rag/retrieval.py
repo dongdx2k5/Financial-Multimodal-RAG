@@ -325,7 +325,7 @@ class HybridRetriever:
                 logger.warning("Colab reranker failed; falling back to hybrid ranking: %s", exc)
                 if rerank_warnings is not None:
                     rerank_warnings.append(
-                        "Reranker trên Colab tạm lỗi hoặc bận; đã dùng xếp hạng hybrid cục bộ."
+                        f"Reranker trên Colab tạm lỗi hoặc bận ({str(exc)[:140]}); đã dùng xếp hạng hybrid cục bộ."
                     )
                 ranked = []
             if ranked:
