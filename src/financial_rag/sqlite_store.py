@@ -75,6 +75,7 @@ class FinancialSQLiteStore:
                     table_cells_json TEXT,
                     financial_rows_json TEXT,
                     chart_points_json TEXT,
+                    note_ref TEXT,
                     accounting_standard TEXT DEFAULT 'unknown',
                     FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
                 );
@@ -164,6 +165,7 @@ class FinancialSQLiteStore:
                         "table_structure_engine": "TEXT",
                         "table_cells_json": "TEXT",
                         "chart_points_json": "TEXT",
+                        "note_ref": "TEXT",
                         "accounting_standard": "TEXT DEFAULT 'unknown'",
                     },
                 )
@@ -274,6 +276,7 @@ class FinancialSQLiteStore:
                     else None,
                     json.dumps(c.financial_rows, ensure_ascii=False) if c.financial_rows else None,
                     json.dumps(c.chart_points, ensure_ascii=False) if c.chart_points else None,
+                    c.note_ref,
                     c.accounting_standard,
                 )
                 for c in chunks
@@ -284,9 +287,9 @@ class FinancialSQLiteStore:
                     id, document_id, source, page, text, ticker, year, scope, bbox_json,
                     extraction_method, ocr_engine, table_json, table_unit,
                     table_structure_engine, table_cells_json, financial_rows_json,
-                    chart_points_json, accounting_standard
+                    chart_points_json, note_ref, accounting_standard
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 chunk_records,
             )
@@ -401,6 +404,7 @@ class FinancialSQLiteStore:
                         chart_points=json.loads(row["chart_points_json"])
                         if row["chart_points_json"]
                         else [],
+                        note_ref=row["note_ref"],
                         accounting_standard=row["accounting_standard"] or "unknown",
                     )
                 )
@@ -631,6 +635,70 @@ class FinancialSQLiteStore:
                 ORDER BY period_label DESC
                 """,
                 (document_id, statement, metric_code),
+            ).fetchall()
+            return [self._row_to_fact(row) for row in rows]
+
+    def list_distinct_metrics(
+        self,
+        document_id: str | None = None,
+        *,
+        ticker: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if document_id:
+            clauses.append("document_id = ?")
+            params.append(document_id)
+        if ticker:
+            clauses.append("UPPER(ticker) = UPPER(?)")
+            params.append(ticker)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT statement, metric_code, metric, accounting_standard, scope
+                FROM facts
+                {where_sql}
+                """,
+                tuple(params),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def query_structured_facts(
+        self,
+        document_id: str | None = None,
+        *,
+        ticker: str | None = None,
+        statement: str | None = None,
+        metric_code: str | None = None,
+        scope: str | None = None,
+    ) -> list[FinancialFact]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if document_id:
+            clauses.append("document_id = ?")
+            params.append(document_id)
+        if ticker:
+            clauses.append("UPPER(ticker) = UPPER(?)")
+            params.append(ticker)
+        if statement:
+            clauses.append("statement = ?")
+            params.append(statement)
+        if metric_code is not None:
+            clauses.append("metric_code = ?")
+            params.append(str(metric_code))
+        if scope in {"consolidated", "separate"}:
+            clauses.append("scope = ?")
+            params.append(scope)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM facts
+                {where_sql}
+                ORDER BY period_label DESC, confidence DESC
+                """,
+                tuple(params),
             ).fetchall()
             return [self._row_to_fact(row) for row in rows]
 

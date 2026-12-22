@@ -10,8 +10,84 @@ import pymupdf
 from bs4 import BeautifulSoup
 
 from .models import Chunk, Document, OCRSpan, PageContent, StructuredTable
+from .text_utils import fold
 
 PAGE_MARKER = re.compile(r"^=====\s*PAGE\s+(\d+)\s*=====\s*$", re.MULTILINE | re.IGNORECASE)
+
+_CONSOLIDATED_TITLE_RE = re.compile(
+    r"\b(?:"
+    r"(?:bao cao tai chinh|bctc)(?: (?:tom tat|giua nien do|ban nien|quy [ivx1-4]+|nam 20\d{2}|da duoc kiem toan|da duoc soat xet)){0,5} hop nhat"
+    r"|(?:bang can doi ke toan|bao cao tinh hinh tai chinh|bao cao ket qua(?: hoat dong)? kinh doanh|bao cao luu chuyen tien te|(?:ban )?thuyet minh bao cao tai chinh)(?: (?:tom tat|giua nien do|ban nien|quy [ivx1-4]+)){0,4} hop nhat"
+    r"|consolidated (?:interim |condensed |audited |reviewed )*(?:financial statements|balance sheet|statement of financial position|income statement|statement of income|statement of profit or loss|cash flow statement|statement of cash flows)"
+    r")\b"
+)
+_SEPARATE_TITLE_RE = re.compile(
+    r"\b(?:"
+    r"(?:bao cao tai chinh|bctc)(?: (?:tom tat|giua nien do|ban nien|quy [ivx1-4]+|nam 20\d{2}|da duoc kiem toan|da duoc soat xet)){0,5} rieng(?!\s+(?:cua cong ty me|biet|re\b|le\s+cua))"
+    r"|(?:bang can doi ke toan|bao cao tinh hinh tai chinh|bao cao ket qua(?: hoat dong)? kinh doanh|bao cao luu chuyen tien te|(?:ban )?thuyet minh bao cao tai chinh)(?: (?:tom tat|giua nien do|ban nien|quy [ivx1-4]+)){0,4} rieng(?!\s+(?:cua cong ty me|biet|re\b))"
+    r"|(?:separate|standalone) (?:interim |condensed |audited |reviewed )*(?:financial statements|balance sheet|statement of financial position|income statement|statement of income|statement of profit or loss|cash flow statement|statement of cash flows)"
+    r")\b"
+)
+_SEPARATE_CROSS_REF_RE = re.compile(
+    r"\b(?:ket hop voi|doc cung|doc kem|cung lap|dong thoi lap|ngoai ra.*lap|phat hanh)\s+"
+    r"(?:bao cao tai chinh|bctc)(?: [a-z0-9]+){0,4} rieng\b"
+)
+
+
+def detect_report_scope(pages: list[PageContent]) -> str:
+    """Determine report scope ('consolidated' | 'separate' | 'unknown') from cover & statement titles."""
+    from .financial_tables import statement_kind
+
+    def _clean_header(raw: str, limit: int = 550) -> str:
+        folded_head = re.sub(r"\s+", " ", fold(raw[:limit])).strip()
+        return _SEPARATE_CROSS_REF_RE.sub(" ", folded_head)
+
+    # 1. Statement page headers carry the most authoritative scope titles.
+    stmt_consolidated = 0
+    stmt_separate = 0
+    for page in pages[:25]:
+        if statement_kind(page.text) in {"balance", "income", "cashflow"}:
+            head = _clean_header(page.text, 550)
+            if _CONSOLIDATED_TITLE_RE.search(head):
+                stmt_consolidated += 1
+            if _SEPARATE_TITLE_RE.search(head):
+                stmt_separate += 1
+    if stmt_consolidated > stmt_separate:
+        return "consolidated"
+    if stmt_separate > stmt_consolidated:
+        return "separate"
+
+    # 2. Cover pages (first 3 pages): check formal report titles, prioritizing consolidated over incidental mentions.
+    cover_consolidated = 0
+    cover_separate = 0
+    cover_parent_only = False
+    for page in pages[:3]:
+        head = _clean_header(page.text, 600)
+        if _CONSOLIDATED_TITLE_RE.search(head):
+            cover_consolidated += 1
+        if _SEPARATE_TITLE_RE.search(head):
+            cover_separate += 1
+        elif re.search(r"\b(?:bao cao tai chinh|bctc) rieng cua cong ty me\b", head):
+            cover_parent_only = True
+    if cover_consolidated > 0 and cover_consolidated >= cover_separate:
+        return "consolidated"
+    if cover_separate > 0 or (cover_parent_only and cover_consolidated == 0):
+        return "separate"
+
+    # 3. Remaining early pages (up to page 12): match only formal report/statement title patterns.
+    early_consolidated = 0
+    early_separate = 0
+    for page in pages[3:12]:
+        head = _clean_header(page.text, 450)
+        if _CONSOLIDATED_TITLE_RE.search(head):
+            early_consolidated += 1
+        if _SEPARATE_TITLE_RE.search(head):
+            early_separate += 1
+    if early_consolidated > early_separate:
+        return "consolidated"
+    if early_separate > early_consolidated:
+        return "separate"
+    return "unknown"
 
 
 def _stable_id(*parts: object) -> str:
@@ -587,14 +663,9 @@ class DocumentLoader:
             pages = self._load_text(path)
         else:
             raise ValueError(f"Unsupported file type: {suffix}")
-        from .financial_tables import detect_accounting_standard, fold
+        from .financial_tables import detect_accounting_standard
 
-        title = fold(" ".join(p.text[:450] for p in pages[:12])).replace(" ", "")
-        scope = (
-            "separate"
-            if "rieng" in title
-            else ("consolidated" if "hopnhat" in title else "unknown")
-        )
+        scope = detect_report_scope(pages)
         accounting_standard = detect_accounting_standard(pages, year=year)
         return Document(
             id=_stable_id("v4", file_digest, ticker, year),

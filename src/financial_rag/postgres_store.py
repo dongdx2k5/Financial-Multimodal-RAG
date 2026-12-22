@@ -136,6 +136,7 @@ class FinancialPostgresStore:
                     table_cells_json JSONB,
                     financial_rows_json JSONB,
                     chart_points_json JSONB,
+                    note_ref TEXT,
                     accounting_standard TEXT DEFAULT 'unknown',
                     search_tsv TSVECTOR
                 )
@@ -146,6 +147,9 @@ class FinancialPostgresStore:
             )
             conn.execute(
                 "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS chart_points_json JSONB"
+            )
+            conn.execute(
+                "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS note_ref TEXT"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_chunks_doc_page ON chunks (document_id, page, seq)"
@@ -338,6 +342,7 @@ class FinancialPostgresStore:
                     else None,
                     json.dumps(c.financial_rows, ensure_ascii=False) if c.financial_rows else None,
                     json.dumps(c.chart_points, ensure_ascii=False) if c.chart_points else None,
+                    c.note_ref,
                     c.accounting_standard,
                     c.text,
                 )
@@ -350,12 +355,12 @@ class FinancialPostgresStore:
                         id, document_id, source, page, text, ticker, year, scope, bbox_json,
                         extraction_method, ocr_engine, table_json, table_unit,
                         table_structure_engine, table_cells_json, financial_rows_json,
-                        chart_points_json, accounting_standard, search_tsv
+                        chart_points_json, note_ref, accounting_standard, search_tsv
                     )
                     VALUES (
                         %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb,
                         %s, %s, %s::jsonb, %s,
-                        %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, to_tsvector('simple', unaccent(%s))
+                        %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, to_tsvector('simple', unaccent(%s))
                     )
                     """,
                     chunk_records,
@@ -491,6 +496,7 @@ class FinancialPostgresStore:
                         table_cells=[TableCell.model_validate(item) for item in cells_raw],
                         ocr_engine=row["ocr_engine"],
                         chart_points=_json_val(row.get("chart_points_json"), []),
+                        note_ref=row.get("note_ref"),
                         accounting_standard=row.get("accounting_standard") or "unknown",
                     )
                 )
@@ -799,6 +805,70 @@ class FinancialPostgresStore:
                 ORDER BY period_label DESC
                 """,
                 (document_id, statement, metric_code),
+            ).fetchall()
+            return [self._row_to_fact(row) for row in rows]
+
+    def list_distinct_metrics(
+        self,
+        document_id: str | None = None,
+        *,
+        ticker: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if document_id:
+            clauses.append("document_id = %s")
+            params.append(document_id)
+        if ticker:
+            clauses.append("UPPER(ticker) = UPPER(%s)")
+            params.append(ticker)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT statement, metric_code, metric, accounting_standard, scope
+                FROM facts
+                {where_sql}
+                """,
+                tuple(params),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def query_structured_facts(
+        self,
+        document_id: str | None = None,
+        *,
+        ticker: str | None = None,
+        statement: str | None = None,
+        metric_code: str | None = None,
+        scope: str | None = None,
+    ) -> list[FinancialFact]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if document_id:
+            clauses.append("document_id = %s")
+            params.append(document_id)
+        if ticker:
+            clauses.append("UPPER(ticker) = UPPER(%s)")
+            params.append(ticker)
+        if statement:
+            clauses.append("statement = %s")
+            params.append(statement)
+        if metric_code is not None:
+            clauses.append("metric_code = %s")
+            params.append(str(metric_code))
+        if scope in {"consolidated", "separate"}:
+            clauses.append("scope = %s")
+            params.append(scope)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM facts
+                {where_sql}
+                ORDER BY period_label DESC NULLS LAST, confidence DESC
+                """,
+                tuple(params),
             ).fetchall()
             return [self._row_to_fact(row) for row in rows]
 

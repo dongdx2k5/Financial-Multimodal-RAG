@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import hashlib
 import re
-import unicodedata
 from typing import Any
 
 from .extraction import is_noise_metric
 from .models import Chunk, FinancialFact, StructuredTable, TableCell
+from .text_utils import fold as _fold
+from .text_utils import parse_localized_number as _parse_vi_number
 
 _ROMAN_OR_CODE = re.compile(r"^(?:[IVXLC]+|[A-Z]|\d{1,4}(?:\.\d+)*)\.?$", re.IGNORECASE)
 _NUM_CELL = re.compile(r"^\(?\s*[-+]?\s*\d[\d.,\s]*\)?\s*%?$")
@@ -27,22 +28,6 @@ _NINE_MONTHS = re.compile(
     r"(?:9T|9\s*tháng|9\s*thang)\D{0,12}((?:19|20)\d{2})", re.IGNORECASE
 )
 _YEAR = re.compile(r"\b((?:19|20)\d{2})\b")
-
-
-def _fold(text: str) -> str:
-    norm = unicodedata.normalize("NFD", text.lower().replace("đ", "d"))
-    return "".join(c for c in norm if unicodedata.category(c) != "Mn")
-
-
-def _parse_vi_number(raw: str) -> float:
-    cleaned = raw.replace(" ", "")
-    if "." in cleaned and "," in cleaned:
-        cleaned = cleaned.replace(".", "").replace(",", ".")
-    elif cleaned.count(".") > 1 or ("." in cleaned and len(cleaned.rsplit(".", 1)[1]) == 3):
-        cleaned = cleaned.replace(".", "")
-    else:
-        cleaned = cleaned.replace(",", ".")
-    return float(cleaned)
 
 
 def parse_table_number(raw: str) -> float | None:

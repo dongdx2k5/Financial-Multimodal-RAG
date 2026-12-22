@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from .financial_tables import canonical_metric_key
 from .models import FinancialFact
+from .text_utils import fold
 
 CURRENCY_SCALES = {
     "vnd": Decimal(1),
@@ -155,13 +156,14 @@ def _raise_unsafe_node(label: str) -> None:
 
 _BINOP_TYPES = (ast.Add, ast.Sub, ast.Mult, ast.Div)
 _UNARYOP_TYPES = (ast.UAdd, ast.USub)
+_VALID_PERIOD_KINDS = {"instant", "quarter", "half_year", "nine_months", "year"}
 
 
 def evaluate_formula(
     expression: str,
     facts_by_id: dict[str, FinancialFact],
     *,
-    result_unit: str = "%",
+    result_unit: str | None = None,
     allow_cross_document: bool = False,
     var_to_fact_id: dict[str, str] | None = None,
 ) -> dict:
@@ -230,8 +232,14 @@ def evaluate_formula(
 
     if any(f.quality == "needs_review" for f in used_facts):
         raise ValueError("Số liệu không khớp kiểm tra kế toán; cần đối chiếu nguồn trước khi tính.")
-    if len({f.scope for f in used_facts}) > 1:
-        raise ValueError("Không trộn phạm vi báo cáo (riêng vs hợp nhất) trong cùng công thức.")
+    scopes = {f.scope for f in used_facts}
+    if len(scopes) > 1 or any(s not in {"separate", "consolidated"} for s in scopes):
+        raise ValueError("Không trộn hoặc dùng phạm vi báo cáo chưa xác định (riêng vs hợp nhất) trong cùng công thức.")
+    if any(f.period_kind not in _VALID_PERIOD_KINDS for f in used_facts):
+        raise ValueError("Dữ kiện thiếu hoặc sai loại kỳ kế toán hợp lệ.")
+    flow_kinds = {f.period_kind for f in used_facts if f.period_kind != "instant"}
+    if len(flow_kinds) > 1:
+        raise ValueError("Không trộn các loại kỳ phát sinh khác nhau (quý, bán niên, 9 tháng, năm) trong cùng công thức.")
     if not allow_cross_document and (
         len({f.source for f in used_facts}) > 1 or len({f.ticker for f in used_facts}) > 1
     ):
@@ -241,75 +249,177 @@ def evaluate_formula(
     if any(not Decimal(str(f.value)).is_finite() for f in used_facts):
         raise ValueError("Số liệu không hữu hạn; cần đối chiếu nguồn.")
 
-    def _fact_quantity(fact: FinancialFact) -> tuple[Decimal, str, str]:
+    def _fact_quantity(fact: FinancialFact) -> tuple[Decimal, str, str, str]:
         raw_dec = Decimal(str(fact.value))
         scale = _unit_scale(fact.unit)
         unit_clean = (fact.unit or "").strip()
+        p_cls = "instant" if fact.period_kind == "instant" else "flow"
         if scale is not None:
             scaled = raw_dec * scale
-            return scaled, "currency", str(scaled)
+            return scaled, "currency", p_cls, str(scaled)
         if unit_clean == "%":
-            return raw_dec, "percent", f"{raw_dec}%"
-        return raw_dec, f"unit:{unit_clean.casefold()}", f"{raw_dec} {unit_clean}"
+            return raw_dec, "percent", p_cls, f"{raw_dec}%"
+        return raw_dec, f"unit:{unit_clean.casefold()}", p_cls, f"{raw_dec} {unit_clean}"
 
     def _combine_mul_div_dim(left_dim: str, op_name: str, right_dim: str) -> str:
-        if right_dim == "scalar":
+        if right_dim == "dimensionless":
             return left_dim
         if op_name == "mult":
-            if left_dim == "scalar":
+            if left_dim == "dimensionless":
                 return right_dim
             if left_dim == right_dim:
                 return f"{left_dim}^2"
             return f"{left_dim}*{right_dim}"
         if left_dim == right_dim:
-            return "scalar"
+            return "dimensionless"
         return f"{left_dim}/{right_dim}"
 
-    def _eval(node: ast.AST) -> tuple[Decimal, str, str]:
+    def _combine_add_period_class(lp: str, rp: str) -> str:
+        if lp == "scalar":
+            return rp
+        if rp == "scalar":
+            return lp
+        if lp != rp:
+            raise ValueError(
+                "Không thể cộng/trừ hoặc lấy bình quân giữa chỉ tiêu thời điểm (instant) và chỉ tiêu thời kỳ."
+            )
+        return lp
+
+    def _combine_mul_div_period_class(lp: str, rp: str) -> str:
+        if lp == "scalar":
+            return rp
+        if rp == "scalar":
+            return lp
+        return lp if lp == rp else "mixed"
+
+    def _eval(node: ast.AST) -> tuple[Decimal, str, str, str]:
         if isinstance(node, ast.Expression):
             return _eval(node.body)
         if isinstance(node, ast.Constant):
             val = Decimal(str(node.value))
-            return val, "scalar", str(val)
+            return val, "dimensionless", "scalar", str(val)
         if isinstance(node, ast.Name):
             return _fact_quantity(resolved_vars[node.id])
         if isinstance(node, ast.UnaryOp):
-            val, dim, txt = _eval(node.operand)
+            val, dim, p_cls, txt = _eval(node.operand)
             if isinstance(node.op, ast.USub):
-                return -val, dim, f"-({txt})"
-            return val, dim, txt
+                return -val, dim, p_cls, f"-({txt})"
+            return val, dim, p_cls, txt
         if isinstance(node, ast.Call):
             assert isinstance(node.func, ast.Name)
             if node.func.id == "abs":
-                v, dim, txt = _eval(node.args[0])
-                return abs(v), dim, f"abs({txt})"
-            v1, d1, t1 = _eval(node.args[0])
-            v2, d2, t2 = _eval(node.args[1])
+                v, dim, p_cls, txt = _eval(node.args[0])
+                return abs(v), dim, p_cls, f"abs({txt})"
+            v1, d1, p1, t1 = _eval(node.args[0])
+            v2, d2, p2, t2 = _eval(node.args[1])
             if d1 != d2:
                 raise ValueError("Hàm avg(a, b) không thể trộn các đơn vị khác loại.")
-            return (v1 + v2) / Decimal(2), d1, f"avg({t1}, {t2})"
+            p_merged = _combine_add_period_class(p1, p2)
+            return (v1 + v2) / Decimal(2), d1, p_merged, f"avg({t1}, {t2})"
         if isinstance(node, ast.BinOp):
-            lv, ld, lt = _eval(node.left)
-            rv, rd, rt = _eval(node.right)
+            lv, ld, lp, lt = _eval(node.left)
+            rv, rd, rp, rt = _eval(node.right)
             if isinstance(node.op, (ast.Add, ast.Sub)):
                 if ld != rd:
                     raise ValueError("Không thể cộng/trừ giữa các đại lượng khác đơn vị.")
+                p_merged = _combine_add_period_class(lp, rp)
                 sym = "+" if isinstance(node.op, ast.Add) else "-"
-                return _SAFE_BINOPS[type(node.op)](lv, rv), ld, f"({lt} {sym} {rt})"
+                return _SAFE_BINOPS[type(node.op)](lv, rv), ld, p_merged, f"({lt} {sym} {rt})"
             if isinstance(node.op, ast.Mult):
-                return lv * rv, _combine_mul_div_dim(ld, "mult", rd), f"({lt} * {rt})"
+                return (
+                    lv * rv,
+                    _combine_mul_div_dim(ld, "mult", rd),
+                    _combine_mul_div_period_class(lp, rp),
+                    f"({lt} * {rt})",
+                )
             if rv == 0:
                 raise ValueError("Không thể chia cho 0.")
-            return lv / rv, _combine_mul_div_dim(ld, "div", rd), f"({lt} / {rt})"
+            return (
+                lv / rv,
+                _combine_mul_div_dim(ld, "div", rd),
+                _combine_mul_div_period_class(lp, rp),
+                f"({lt} / {rt})",
+            )
         raise ValueError(f"Biểu thức không được hỗ trợ: {type(node).__name__}.")
 
-    result, _, readable = _eval(tree)
+    result, dim, _, readable = _eval(tree)
+    if not result.is_finite():
+        raise ValueError("Kết quả công thức không hữu hạn.")
+
+    raw_ru = " ".join((result_unit or "").strip().split())
+    if dim == "currency":
+        if raw_ru:
+            out_scale = _unit_scale(raw_ru)
+            if out_scale is None:
+                raise ValueError(
+                    f"Biểu thức tiền tệ yêu cầu đơn vị kết quả là tiền tệ hợp lệ, không phải {raw_ru!r}."
+                )
+            final_unit = raw_ru
+        else:
+            first_curr = next(
+                (f for f in used_facts if _unit_scale(f.unit) is not None),
+                None,
+            )
+            if first_curr is None or not first_curr.unit:
+                raise ValueError("Không xác định được đơn vị tiền tệ cho kết quả công thức.")
+            final_unit = " ".join(first_curr.unit.strip().split())
+            out_scale = _unit_scale(final_unit)
+            if out_scale is None:
+                raise ValueError(f"Đơn vị tiền tệ không hợp lệ: {final_unit!r}.")
+        result = result / out_scale
+        if out_scale != Decimal(1):
+            readable = f"{readable} / {out_scale}"
+    elif dim == "dimensionless":
+        if raw_ru and _unit_scale(raw_ru) is not None:
+            raise ValueError(
+                f"Biểu thức không thứ nguyên (tỷ số/hệ số) không thể nhận đơn vị tiền tệ: {raw_ru!r}."
+            )
+        if not raw_ru:
+            final_unit = "%"
+        else:
+            ru_fold = fold(raw_ru)
+            if raw_ru == "%" or ru_fold in {"%", "phan tram"}:
+                final_unit = "%"
+            elif ru_fold in {"lan", "x", "he so", "times"}:
+                final_unit = "lần"
+            else:
+                raise ValueError(
+                    f"Đơn vị không hợp lệ cho biểu thức tỷ số/hệ số: {raw_ru!r} (chỉ dùng '%' hoặc 'lần')."
+                )
+    elif dim == "percent":
+        if raw_ru and _unit_scale(raw_ru) is not None:
+            raise ValueError(f"Biểu thức phần trăm không thể nhận đơn vị tiền tệ: {raw_ru!r}.")
+        ru_fold = fold(raw_ru) if raw_ru else ""
+        if not raw_ru or raw_ru == "%" or ru_fold in {"%", "phan tram"}:
+            final_unit = "%"
+        elif ru_fold in {"diem %", "diem phan tram"}:
+            final_unit = "điểm %"
+        else:
+            raise ValueError(f"Đơn vị không khớp thứ nguyên phần trăm: {raw_ru!r}.")
+    elif dim.startswith("unit:"):
+        expected_unit = dim.removeprefix("unit:")
+        if raw_ru:
+            if _unit_scale(raw_ru) is not None or fold(raw_ru) != fold(expected_unit):
+                raise ValueError(f"Đơn vị kết quả {raw_ru!r} không khớp đơn vị dữ kiện.")
+            final_unit = raw_ru
+        else:
+            final_unit = next(
+                (
+                    " ".join((f.unit or "").strip().split())
+                    for f in used_facts
+                    if _unit_scale(f.unit) is None and (f.unit or "").strip() != "%"
+                ),
+                expected_unit,
+            )
+    else:
+        raise ValueError(f"Thứ nguyên kết quả công thức không hợp lệ: {dim}.")
+
     if not result.is_finite():
         raise ValueError("Kết quả công thức không hữu hạn.")
     return {
         "operation": "formula",
         "value": str(result),
         "formula": readable,
-        "unit": result_unit,
+        "unit": final_unit,
         "facts": [f.model_dump() for f in used_facts],
     }

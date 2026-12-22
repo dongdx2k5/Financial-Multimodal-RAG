@@ -142,7 +142,7 @@ class AskRequest(BaseModel):
     question: str = Field(min_length=3, max_length=2000)
     top_k: int = Field(default=5, ge=1, le=20)
     document_id: str | None = None
-    use_llm: bool = False
+    use_llm: bool | None = None
 
 
 class AskResponse(BaseModel):
@@ -153,7 +153,11 @@ class AskResponse(BaseModel):
     llm_model: str | None = None
     llm_elapsed_seconds: float | None = None
     answer_status: Literal[
-        "answered", "evidence_only", "needs_clarification", "insufficient_evidence"
+        "answered",
+        "evidence_only",
+        "needs_clarification",
+        "insufficient_evidence",
+        "insufficient_data",
     ] = "evidence_only"
     reason_code: str = ""
     steps: list[str] = Field(default_factory=list)
