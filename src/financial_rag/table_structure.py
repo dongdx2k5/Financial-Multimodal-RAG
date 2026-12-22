@@ -7,10 +7,11 @@ unrotated PDF points, as in PyMuPDF's ``get_text('words')`` output.
 
 import math
 import re
-import unicodedata
 from pathlib import Path
 
 import pymupdf
+
+from .text_utils import fold
 
 
 class TableStructureError(RuntimeError):
@@ -177,9 +178,7 @@ def _statement_region(lines, page_rect):
     """Conservative fallback candidate, explicitly NOT a trained layout detector."""
     ordered = sorted(lines, key=lambda line: (line["bbox"][1], line["bbox"][0]))
     heading = " ".join(line["text"] for line in ordered if line["bbox"][1] < page_rect.height * 0.3)
-    heading = unicodedata.normalize("NFD", heading.lower().replace("đ", "d"))
-    heading = "".join(c for c in heading if unicodedata.category(c) != "Mn")
-    heading = re.sub(r"\s+", "", heading)
+    heading = re.sub(r"\s+", "", fold(heading))
     if not any(
         title in heading
         for title in ("bangcandoiketoan", "baocaotinhhinhtaichinh", "baocaoketqua", "baocaoluu")

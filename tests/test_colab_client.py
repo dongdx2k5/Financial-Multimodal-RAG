@@ -1914,7 +1914,7 @@ def test_colab_rapidocr_empty_output_resets_and_parse_page_falls_back(monkeypatc
     assert res["ocr_engine"] == "vietocr+rapidocr"
 
 
-def test_validate_output_accepts_equivalent_dates_and_thousands_but_rejects_rounding():
+def test_validate_output_accepts_equivalent_dates_and_thousands_and_within_1pct_unit_conversion():
     evidence = [
         Evidence(
             chunk_id="c1",
@@ -1927,8 +1927,8 @@ def test_validate_output_accepts_equivalent_dates_and_thousands_but_rejects_roun
     assert validate_output("Tại ngày 30.06.2026 là 36.259.250.864 VND [1].", evidence) is None
     assert validate_output("Tại ngày 30/6/2026 là 36,259,250,864 VND [1].", evidence) is None
     assert validate_output("Tại ngày 30/06/2026 là 36.259.250.864 VND [1].", evidence) is None
-    assert validate_output("Khoản này khoảng 36,26 tỷ VND [1].", evidence) is not None
-    assert validate_output("Khoản này khoảng 36.3 tỷ VND [1].", evidence) is not None
+    assert validate_output("Khoản này khoảng 36,26 tỷ VND [1].", evidence) is None
+    assert validate_output("Khoản này khoảng 37,5 tỷ VND [1].", evidence) is not None
     assert validate_output("Giá trị là 999 VND [1].", evidence) is not None
 
 
@@ -1944,7 +1944,7 @@ def test_service_ask_retries_on_number_mismatch_and_reports_rerank_error(tmp_pat
             synth_calls.append(payload["question"])
             if len(synth_calls) == 1:
                 return {
-                    "answer": "Tình hình đầu tư đạt khoảng 36,26 tỷ VND [1].",
+                    "answer": "Tình hình đầu tư đạt khoảng 45,80 tỷ VND [1].",
                     "model": "Qwen2.5-7B-Instruct",
                     "elapsed_seconds": 0.2,
                 }

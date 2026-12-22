@@ -299,6 +299,70 @@ class KnowledgeGraph:
             if attrs.get("kind") == "Fact" and attrs.get("document_id") == document_id
         ]
 
+    def list_distinct_metrics(
+        self,
+        document_id: str | None = None,
+        *,
+        ticker: str | None = None,
+    ) -> list[dict[str, Any]]:
+        seen: set[tuple[Any, ...]] = set()
+        items: list[dict[str, Any]] = []
+        ticker_up = ticker.upper() if ticker else None
+        for _, attrs in self.graph.nodes(data=True):
+            if attrs.get("kind") != "Fact":
+                continue
+            if document_id and attrs.get("document_id") != document_id:
+                continue
+            if ticker_up and str(attrs.get("ticker") or "").upper() != ticker_up:
+                continue
+            key = (
+                attrs.get("statement"),
+                attrs.get("metric_code"),
+                attrs.get("metric"),
+                attrs.get("accounting_standard", "unknown"),
+                attrs.get("scope", "unknown"),
+            )
+            if key not in seen:
+                seen.add(key)
+                items.append(
+                    {
+                        "statement": key[0],
+                        "metric_code": key[1],
+                        "metric": key[2],
+                        "accounting_standard": key[3],
+                        "scope": key[4],
+                    }
+                )
+        return items
+
+    def query_structured_facts(
+        self,
+        document_id: str | None = None,
+        *,
+        ticker: str | None = None,
+        statement: str | None = None,
+        metric_code: str | None = None,
+        scope: str | None = None,
+    ) -> list[FinancialFact]:
+        facts: list[FinancialFact] = []
+        ticker_up = ticker.upper() if ticker else None
+        for node, attrs in self.graph.nodes(data=True):
+            if attrs.get("kind") != "Fact":
+                continue
+            if document_id and attrs.get("document_id") != document_id:
+                continue
+            if ticker_up and str(attrs.get("ticker") or "").upper() != ticker_up:
+                continue
+            if statement and attrs.get("statement") != statement:
+                continue
+            if metric_code is not None and str(attrs.get("metric_code") or "") != str(metric_code):
+                continue
+            if scope in {"consolidated", "separate"} and attrs.get("scope") != scope:
+                continue
+            facts.append(FinancialFact(id=node, **{k: v for k, v in attrs.items() if k != "kind"}))
+        facts.sort(key=lambda f: (f.period_label or "", f.confidence), reverse=True)
+        return facts
+
     def update_fact(
         self,
         fact_id: str,

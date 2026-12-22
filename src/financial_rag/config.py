@@ -36,8 +36,12 @@ class Settings(BaseSettings):
     # Remote Google Colab T4+ GPU Inference API (local app keeps Web/SQLite DB)
     colab_gpu_url: str | None = None
     colab_api_token: str | None = None
+    colab_qa_llm_enabled: bool = False
     colab_timeout: float = 120.0
-    colab_lock_timeout: float = 3.0
+    colab_lock_timeout: float = 45.0
+    colab_rerank_timeout: float = 45.0
+    colab_max_retries: int = 2
+    colab_retry_backoff: float = 0.4
     colab_ocr_enabled: bool = False
     colab_embeddings_enabled: bool = False
     colab_table_pipeline_enabled: bool = False
@@ -47,6 +51,10 @@ class Settings(BaseSettings):
     colab_ocr_workers: int = 2
     colab_ocr_dpi: int = 200
     colab_cache_tag: str | None = None
+    # Reranker backend: none | onnx (local ONNX CPU) | cpu (local CPU) | colab_gpu
+    rerank_backend: Literal["none", "onnx", "cpu", "colab_gpu"] = "none"
+    rerank_model_path: str | None = None
+    rerank_candidates: int = 20
     colab_rerank_enabled: bool = False
     colab_rerank_candidates: int = 20
     graph_expand_context: bool = True
@@ -67,6 +75,10 @@ class Settings(BaseSettings):
 
     # Optional API Bearer Authentication (empty/None disables auth for local UI)
     api_auth_token: str | None = None
+
+    @property
+    def llm_default_enabled(self) -> bool:
+        return bool(self.colab_gpu_url and self.colab_qa_llm_enabled)
 
     @property
     def index_dir(self) -> Path:

@@ -31,7 +31,12 @@ from financial_rag.models import AskResponse, Document, PageContent
 from financial_rag.quality import check_facts
 from financial_rag.service import FinancialRAGService
 
-ABSTENTION_STATUSES = {"needs_clarification", "evidence_only", "insufficient_evidence"}
+ABSTENTION_STATUSES = {
+    "needs_clarification",
+    "evidence_only",
+    "insufficient_evidence",
+    "insufficient_data",
+}
 
 
 def _word_row(y: float, label: str, code: str, col1: str, col2: str) -> list[list[Any]]:
@@ -418,8 +423,8 @@ def build_synthetic_eval_suite() -> dict[str, Any]:
             "kind": "abstention",
             "document_id": "eval-tt99-2026",
             "question": "Doanh thu thuần năm 2023 là bao nhiêu?",
-            "expected_status": "insufficient_evidence",
-            "expected_reason_code": "fact_validation_failed",
+            "expected_status": "insufficient_data",
+            "expected_reason_code": "missing_structured_data",
             "expected_mode": "evidence",
         },
         {
@@ -438,8 +443,8 @@ def build_synthetic_eval_suite() -> dict[str, Any]:
             "kind": "abstention",
             "document_id": "eval-tt99-2026",
             "question": "Lợi nhuận sau thuế hợp nhất quý 1/2026 là bao nhiêu?",
-            "expected_status": "insufficient_evidence",
-            "expected_reason_code": "fact_validation_failed",
+            "expected_status": "insufficient_data",
+            "expected_reason_code": "missing_structured_data",
             "expected_mode": "evidence",
             "expected_text": "không khớp",
         },

@@ -2,7 +2,88 @@ from calendar import monthrange
 from collections import defaultdict
 from decimal import Decimal
 
+from .calculator import _unit_scale
 from .financial_tables import infer_standard_from_facts
+
+
+def _resolve_fact_scales(facts_list) -> tuple[list[Decimal], Decimal] | None:
+    """Return per-fact multipliers and target divisor to express all facts in facts_list[0]'s unit."""
+    units = [(f.unit or "").strip() for f in facts_list]
+    if len(set(units)) == 1:
+        return [Decimal(1)] * len(facts_list), Decimal(1)
+    if any(not u for u in units):
+        return None
+    scales = [_unit_scale(u) for u in units]
+    if any(s is None for s in scales):
+        return None
+    assert all(s is not None for s in scales)
+    typed_scales = [s for s in scales if s is not None]
+    return typed_scales, typed_scales[0]
+
+
+def _cashflow_reconciliation_dates(
+    period_kind: str | None, period_label: str | None, metric_code: str
+) -> tuple[set[str], str] | None:
+    """Resolve candidate balance.110 instant dates and primary date_label for cashflow 60/70."""
+    if not period_label or metric_code not in {"60", "70"}:
+        return None
+    if period_kind == "quarter" and "-Q" in period_label:
+        year_str, quarter_str = period_label.split("-Q", 1)
+        if not (year_str.isdigit() and quarter_str.isdigit()):
+            return None
+        year, quarter = int(year_str), int(quarter_str)
+        if not 1 <= quarter <= 4:
+            return None
+        if metric_code == "60":
+            month = (quarter - 1) * 3 + 1
+            start_label = f"{year}-{month:02d}-01"
+            if quarter == 1:
+                prev_end_label = f"{year - 1}-12-31"
+            else:
+                prev_month = (quarter - 1) * 3
+                prev_end_label = f"{year}-{prev_month:02d}-{monthrange(year, prev_month)[1]:02d}"
+            return {start_label, prev_end_label}, start_label
+        month = quarter * 3
+        date_label = f"{year}-{month:02d}-{monthrange(year, month)[1]:02d}"
+        return {date_label}, date_label
+
+    if period_kind == "year" and len(period_label) == 4 and period_label.isdigit():
+        year = int(period_label)
+        if metric_code == "60":
+            start_label = f"{year}-01-01"
+            return {start_label, f"{year - 1}-12-31"}, start_label
+        date_label = f"{year}-12-31"
+        return {date_label}, date_label
+
+    if period_kind == "half_year" and "-H" in period_label:
+        year_str, half_str = period_label.split("-H", 1)
+        if not (len(year_str) == 4 and year_str.isdigit() and half_str in {"1", "2"}):
+            return None
+        year, half = int(year_str), int(half_str)
+        if half == 1:
+            if metric_code == "60":
+                start_label = f"{year}-01-01"
+                return {start_label, f"{year - 1}-12-31"}, start_label
+            date_label = f"{year}-06-30"
+            return {date_label}, date_label
+        if metric_code == "60":
+            start_label = f"{year}-07-01"
+            return {start_label, f"{year}-06-30"}, start_label
+        date_label = f"{year}-12-31"
+        return {date_label}, date_label
+
+    if period_kind == "nine_months" and period_label.endswith("-9M"):
+        year_str = period_label.removesuffix("-9M")
+        if not (len(year_str) == 4 and year_str.isdigit()):
+            return None
+        year = int(year_str)
+        if metric_code == "60":
+            start_label = f"{year}-01-01"
+            return {start_label, f"{year - 1}-12-31"}, start_label
+        date_label = f"{year}-09-30"
+        return {date_label}, date_label
+
+    return None
 
 RULES_TT99 = {
     "income": [
@@ -113,8 +194,28 @@ def check_facts(facts, accounting_standard: str | None = None):
                     }
                 )
                 continue
-            expected = sum(
-                Decimal(str(mapping[code].value)) * coef for code, coef in active_terms.items()
+            involved_facts = [mapping[target], *[mapping[code] for code in active_terms]]
+            scale_info = _resolve_fact_scales(involved_facts)
+            if scale_info is None:
+                checks.append(
+                    {
+                        **item,
+                        "status": "fail",
+                        "reason": "Đơn vị không đồng nhất giữa các chỉ tiêu trong công thức.",
+                        "fact_ids": [mapping[code].id for code in codes],
+                    }
+                )
+                for code in codes:
+                    mapping[code].quality = "needs_review"
+                continue
+            scales, target_scale = scale_info
+            term_scales = dict(zip(active_terms, scales[1:], strict=True))
+            expected = (
+                sum(
+                    Decimal(str(mapping[code].value)) * term_scales[code] * coef
+                    for code, coef in active_terms.items()
+                )
+                / target_scale
             )
             actual = Decimal(str(mapping[target].value))
             ok = actual == expected
@@ -134,32 +235,14 @@ def check_facts(facts, accounting_standard: str | None = None):
                     fact.quality = "consistent"  # Arithmetic consistency is not human verification.
     # Match only the exact cash-flow opening/closing dates, entity, and report scope.
     for fact in facts:
-        if (
-            fact.statement != "cashflow"
-            or fact.metric_code not in {"60", "70"}
-            or fact.period_kind != "quarter"
-            or not fact.period_label
-            or "-Q" not in fact.period_label
-        ):
+        if fact.statement != "cashflow" or fact.metric_code not in {"60", "70"}:
             continue
-        year_str, quarter_str = fact.period_label.split("-Q", 1)
-        if not (year_str.isdigit() and quarter_str.isdigit()):
+        resolved_dates = _cashflow_reconciliation_dates(
+            fact.period_kind, fact.period_label, fact.metric_code
+        )
+        if resolved_dates is None:
             continue
-        year, quarter = int(year_str), int(quarter_str)
-        if fact.metric_code == "60":
-            month = (quarter - 1) * 3 + 1
-            start_label = f"{year}-{month:02d}-01"
-            if quarter == 1:
-                prev_end_label = f"{year - 1}-12-31"
-            else:
-                prev_month = (quarter - 1) * 3
-                prev_end_label = f"{year}-{prev_month:02d}-{monthrange(year, prev_month)[1]:02d}"
-            candidate_dates = {start_label, prev_end_label}
-            date_label = start_label
-        else:
-            month = quarter * 3
-            date_label = f"{year}-{month:02d}-{monthrange(year, month)[1]:02d}"
-            candidate_dates = {date_label}
+        candidate_dates, date_label = resolved_dates
         matches = [
             other
             for other in facts
@@ -193,8 +276,23 @@ def check_facts(facts, accounting_standard: str | None = None):
             )
             continue
         other = matches[0]
-        delta = Decimal(str(fact.value)) - Decimal(str(other.value))
-        ok = delta == 0 and fact.unit == other.unit
+        pair_scales = _resolve_fact_scales([fact, other])
+        if pair_scales is None:
+            checks.append(
+                {
+                    **item,
+                    "status": "fail",
+                    "reason": "Đơn vị không đồng nhất giữa LCTT và CĐKT.",
+                    "fact_ids": [fact.id, other.id],
+                }
+            )
+            for involved in [fact, other]:
+                involved.quality = "needs_review"
+            continue
+        p_scales, base_scale = pair_scales
+        other_in_fact_unit = Decimal(str(other.value)) * p_scales[1] / base_scale
+        delta = Decimal(str(fact.value)) - other_in_fact_unit
+        ok = delta == 0
         checks.append(
             {
                 **item,

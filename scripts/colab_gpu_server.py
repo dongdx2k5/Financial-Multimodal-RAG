@@ -7,6 +7,7 @@ safely on the user's local machine.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import gc
 import hmac
@@ -21,10 +22,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import weakref
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 app = FastAPI(title="Colab GPU Worker — Multimodal RAG Financial", version="0.2.0")
@@ -35,6 +38,9 @@ QA_LLM_MODEL_ID = os.environ.get("COLAB_QA_LLM_MODEL", "Qwen/Qwen2.5-7B-Instruct
 PADDLE_VL_MODEL_ID = os.environ.get("COLAB_PADDLE_VL_MODEL", "PaddlePaddle/PaddleOCR-VL-1.8")
 EMBED_MODEL_ID = os.environ.get("COLAB_EMBED_MODEL", "BAAI/bge-m3")
 RERANK_MODEL_ID = os.environ.get("COLAB_RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
+# Default reranker to CPU on Colab T4 so 100% of 15GB VRAM stays dedicated to QA LLM / VLM.
+RERANK_DEVICE = os.environ.get("COLAB_RERANK_DEVICE", "cpu").strip().lower() or "cpu"
+QUEUE_TIMEOUT_SECONDS = max(5.0, float(os.environ.get("COLAB_QUEUE_TIMEOUT", "90.0")))
 TABLE_ENGINE = os.environ.get("COLAB_TABLE_ENGINE", "paddleocr_vl").strip().lower() or "paddleocr_vl"
 PADDLE_VL_MAX_PIXELS = max(65536, int(os.environ.get("COLAB_PADDLE_VL_MAX_PIXELS", "600000")))
 PADDLE_VL_MAX_SIDE = max(512, int(os.environ.get("COLAB_PADDLE_VL_MAX_SIDE", "1280")))
@@ -55,6 +61,7 @@ _STATE: dict[str, Any] = {
     "paddle_processor": None,
     "embedder": None,
     "reranker": None,
+    "reranker_device": None,
     "ocr": None,
     "doclayout": None,
     "slanet": None,
@@ -62,6 +69,52 @@ _STATE: dict[str, Any] = {
     "vietocr_error": None,
 }
 _GPU_LOCK = threading.Lock()
+_RERANK_LOCK = threading.Lock()
+_LOOP_ASYNC_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+_LOOP_RERANK_ASYNC_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_loop_lock(
+    registry: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock],
+) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = registry.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        registry[loop] = lock
+    return lock
+
+
+@app.middleware("http")
+async def _serialize_inference_requests(request: Request, call_next):
+    """Queue concurrent /v1/* HTTP requests via asyncio.Lock so T4 GPU never OOMs or drops bursts."""
+    path = request.url.path
+    if not path.startswith("/v1/"):
+        return await call_next(request)
+
+    rerank_on_cpu = path == "/v1/rerank" and _resolve_rerank_device() == "cpu"
+    async_lock = (
+        _get_loop_lock(_LOOP_RERANK_ASYNC_LOCKS)
+        if rerank_on_cpu
+        else _get_loop_lock(_LOOP_ASYNC_LOCKS)
+    )
+    timeout_s = max(5.0, float(os.environ.get("COLAB_QUEUE_TIMEOUT", str(QUEUE_TIMEOUT_SECONDS))))
+    try:
+        await asyncio.wait_for(async_lock.acquire(), timeout=timeout_s)
+    except TimeoutError:
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": "2"},
+            content={"detail": f"Colab worker queue busy after {timeout_s:.0f}s; retry shortly."},
+        )
+    try:
+        return await call_next(request)
+    finally:
+        async_lock.release()
 VIETOCR_BATCH_SIZE = max(1, int(os.environ.get("COLAB_VIETOCR_BATCH_SIZE", "32")))
 
 _VIETOCR_VOCAB = (
@@ -160,13 +213,22 @@ def _gpu_info() -> dict[str, Any]:
         return {"available": False, "name": "unknown"}
 
 
-def _release_cuda_cache() -> None:
-    gc.collect()
+def _release_cuda_cache(*, force: bool = False, low_vram_gb: float = 4.0) -> None:
+    """Release CUDA cache only on model offload, OOM recovery, or tight VRAM to avoid allocator stalls."""
+    if force:
+        gc.collect()
     try:
         import torch
 
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if not torch.cuda.is_available():
+            return
+        if not force:
+            gpu = _gpu_info()
+            free_gb = gpu.get("vram_free_gb")
+            if isinstance(free_gb, (int, float)) and float(free_gb) >= low_vram_gb:
+                return
+            gc.collect()
+        torch.cuda.empty_cache()
     except ImportError:
         pass
 
@@ -183,6 +245,8 @@ def _release_state_model(slot: str) -> None:
         _STATE["qa_llm_id"] = None
     elif slot == "paddle_vl":
         _STATE["paddle_processor"] = None
+    elif slot == "reranker":
+        _STATE["reranker_device"] = None
     del model_obj
 
 
@@ -203,9 +267,11 @@ def _ensure_vram_budget(min_free_gb: float = 3.5, *, keep: set[str] | None = Non
     for slot in ("qa_llm", "vlm", "paddle_vl", "doclayout", "vietocr", "reranker", "embedder"):
         if slot in keep_set or _STATE.get(slot) is None:
             continue
+        if slot == "reranker" and _STATE.get("reranker_device") == "cpu":
+            continue
         _release_state_model(slot)
         evicted.append(slot)
-        _release_cuda_cache()
+        _release_cuda_cache(force=True)
         if float(_gpu_info().get("vram_free_gb") or 0.0) >= min_free_gb:
             break
     if evicted:
@@ -426,13 +492,44 @@ class _TransformersReranker:
         return scores
 
 
-def _get_reranker():
+def _resolve_rerank_device(*, force_cpu: bool = False) -> str:
+    if force_cpu:
+        return "cpu"
+    pref = os.environ.get("COLAB_RERANK_DEVICE", RERANK_DEVICE).strip().lower() or "cpu"
+    if pref == "cpu":
+        return "cpu"
+    gpu = _gpu_info()
+    if not gpu.get("available"):
+        return "cpu"
+    free_gb = gpu.get("vram_free_gb")
+    if pref == "auto":
+        if isinstance(free_gb, (int, float)) and float(free_gb) < 3.0:
+            return "cpu"
+        return "cuda"
+    return "cuda"
+
+
+def _get_reranker(*, force_cpu: bool = False):
+    desired_device = _resolve_rerank_device(force_cpu=force_cpu)
     if _STATE["reranker"] is not None:
-        return _STATE["reranker"]
+        current_dev = _STATE.get("reranker_device")
+        if current_dev in (None, desired_device) and not (force_cpu and current_dev == "cuda"):
+            return _STATE["reranker"]
+        _release_state_model("reranker")
+        _release_cuda_cache(force=True)
 
     model_id = os.environ.get("COLAB_RERANK_MODEL", RERANK_MODEL_ID)
-    _ensure_vram_budget(min_free_gb=2.5, keep={"reranker"})
-    device = "cuda" if _gpu_info().get("available") else "cpu"
+    device = desired_device
+    if device == "cuda":
+        # Never evict loaded qa_llm just to load reranker; fall back to CPU if T4 VRAM is tight.
+        _ensure_vram_budget(min_free_gb=2.0, keep={"reranker", "qa_llm"})
+        free_after = _gpu_info().get("vram_free_gb")
+        if isinstance(free_after, (int, float)) and float(free_after) < 1.5:
+            logging.getLogger(__name__).info(
+                "T4 VRAM tight (%.2f GB free); placing reranker on CPU to preserve QA LLM.",
+                float(free_after),
+            )
+            device = "cpu"
     try:
         from sentence_transformers import CrossEncoder
 
@@ -463,6 +560,7 @@ def _get_reranker():
             seq_model.eval()
         model = _TransformersReranker(tokenizer, seq_model, device)
     _STATE["reranker"] = model
+    _STATE["reranker_device"] = device
     return model
 
 
@@ -857,6 +955,7 @@ def health() -> dict[str, Any]:
             "paddle_vl": active_paddle_vl,
             "embed": EMBED_MODEL_ID,
             "reranker": os.environ.get("COLAB_RERANK_MODEL", RERANK_MODEL_ID),
+            "reranker_device": _STATE.get("reranker_device") or _resolve_rerank_device(),
             "table_engine": active_table_engine,
             "qa_llm_loaded": _STATE["qa_llm"] is not None,
             "vlm_loaded": _STATE["vlm"] is not None,
@@ -907,39 +1006,207 @@ def _normalize_synthesis_citations(answer: str, evidence_text: str) -> str:
     return normalized
 
 
+_SYNTHESIZE_SYSTEM_PROMPT = (
+    "Bạn là chuyên gia phân tích Báo cáo Tài chính có kiểm chứng nguồn nghiêm ngặt.\n"
+    "Hãy đọc kỹ Câu hỏi và Bằng chứng (gồm các đoạn [1], [2]... và phần phép tính Decimal đã xác minh nếu có), "
+    "rồi trả về DUY NHẤT một JSON object hợp lệ theo cấu trúc:\n"
+    '{"sufficient": bool, "answer": str, "missing_info": [str], "citations": [int]}\n'
+    "QUY TẮC BẮT BUỘC:\n"
+    "1) Nếu thiếu bất kỳ dữ kiện then chốt nào trong Bằng chứng để trả lời chắc chắn -> đặt "
+    '"sufficient": false, "answer": "", "citations": [], và liệt kê cụ thể các thông tin còn thiếu vào "missing_info". '
+    "TUYỆT ĐỐI KHÔNG suy diễn, không đoán số và không dùng kiến thức bên ngoài báo cáo.\n"
+    "2) Nếu đủ dữ kiện (\"sufficient\": true) -> đặt \"missing_info\": [] và viết \"answer\" bằng tiếng Việt: "
+    "BẮT BUỘC trả lời thẳng trọng tâm ngay câu đầu tiên, sau đó nêu tối đa 2-4 ý dẫn chứng súc tích (mỗi ý 1 dòng) "
+    "kèm mã trích dẫn [1], [2]... ở cuối mỗi dòng (không chép dài dòng nguyên văn cả đoạn gốc, KHÔNG dùng [Trang 7]).\n"
+    "3) BẮT BUỘC trích dẫn NGUYÊN VĂN chuỗi số và đơn vị từ Bằng chứng gốc hoặc từ khối phép tính Decimal đi kèm "
+    "(KHÔNG tự tính nhẩm số mới, KHÔNG tự làm tròn hay viết tắt như đổi '13.217.639.635.987' thành '13,2 nghìn tỷ').\n"
+    "4) Với câu hỏi 'tại sao / nguyên nhân': chỉ đặt \"sufficient\": true nếu có đoạn [LOẠI: VĂN BẢN THUYẾT MINH] "
+    "nêu rõ nguyên nhân kèm trích dẫn [i] tới đoạn đó; nếu chỉ thấy biến động số trên [LOẠI: BẢNG SỐ LIỆU] mà không có "
+    "lời giải thích nguyên nhân thì BẮT BUỘC đặt \"sufficient\": false và ghi \"missing_info\": "
+    '["Thuyết minh giải trình nguyên nhân biến động"].'
+)
+
+_POT_SYSTEM_PROMPT = (
+    "Bạn là bộ phân tích Báo cáo Tài chính theo kiến trúc Program-of-Thought "
+    "(tách biệt hoàn toàn trích xuất số liệu khỏi tính toán).\n"
+    "QUY TẮC BẮT BUỘC:\n"
+    "1) TUYỆT ĐỐI KHÔNG tự tính nhẩm các phép toán tài chính (tăng trưởng, chênh lệch, "
+    "biên lợi nhuận, Nợ/VCSH, tỷ trọng...).\n"
+    "2) BẮT BUỘC trích dẫn và trích xuất NGUYÊN VĂN chuỗi số và đơn vị từ Bằng chứng gốc "
+    "(KHÔNG tự làm tròn, KHÔNG quy đổi đơn vị hay viết tắt như đổi '13.217.639.635.987' "
+    "thành '13,2 nghìn tỷ'; số âm trong ngoặc đơn như '(20.000.000.000)' phải ghi số âm -20000000000).\n"
+    "3) Trả về DUY NHẤT một JSON object hợp lệ theo cấu trúc:\n"
+    "{\n"
+    '  "intent": "lookup" | "calculation" | "explanation",\n'
+    '  "extracted_facts": [\n'
+    '    {"name": "ten_bien", "value": 123456, "unit": "VND", "period": "2026", "source_id": 1}\n'
+    "  ],\n"
+    '  "formula": "(doanh_thu_2026 - doanh_thu_2025) / abs(doanh_thu_2025) * 100" | null,\n'
+    '  "reasoning": "Giải thích ngắn gọn bằng tiếng Việt (KHÔNG điền kết quả tự tính nhẩm)"\n'
+    "}\n"
+    "4) Quy định theo intent:\n"
+    "- 'lookup': Chỉ tra cứu trực tiếp số liệu có sẵn -> đặt formula = null, source_id khớp mã [1], [2]...\n"
+    "- 'calculation': Cần tính toán -> liệt kê đủ biến trong extracted_facts và viết formula "
+    "CHỈ dùng tên biến, hằng số, phép toán + - * / () và hàm abs(x).\n"
+    "- 'explanation': Giải thích định tính / nguyên nhân -> đặt formula = null. "
+    "Với câu hỏi 'tại sao / nguyên nhân': chỉ nêu nguyên nhân nếu đoạn [LOẠI: VĂN BẢN THUYẾT MINH] "
+    "ghi rõ nguyên nhân kèm source_id trỏ đúng đoạn đó; nếu chỉ thấy số liệu tăng/giảm trên "
+    "[LOẠI: BẢNG SỐ LIỆU] mà không có lời giải thích thì phải ghi rõ "
+    "'Chưa đủ bằng chứng giải thích nguyên nhân'."
+)
+
+
+def _extract_first_json_object(
+    raw_text: str,
+    *,
+    required_keys: set[str] | None = None,
+) -> dict[str, Any] | None:
+    """Safely decode the first valid JSON object in `raw_text` using `JSONDecoder.raw_decode` (MED-05)."""
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    idx = 0
+    length = len(text)
+    first_any_dict: dict[str, Any] | None = None
+    while idx < length:
+        brace_pos = text.find("{", idx)
+        if brace_pos == -1:
+            break
+        try:
+            obj, end_pos = decoder.raw_decode(text, brace_pos)
+        except json.JSONDecodeError:
+            idx = brace_pos + 1
+            continue
+        if isinstance(obj, dict):
+            if required_keys is None or required_keys.issubset(obj.keys()):
+                return obj
+            if first_any_dict is None:
+                first_any_dict = obj
+        idx = max(brace_pos + 1, end_pos)
+    return first_any_dict if required_keys is None else None
+
+
+def _try_extract_server_pot_dict(raw_text: str) -> dict[str, Any] | None:
+    return _extract_first_json_object(raw_text, required_keys={"intent", "extracted_facts"})
+
+
+def _extract_citation_ints(text: str) -> list[int]:
+    out: list[int] = []
+    for grp in re.findall(r"\[(\d+(?:\s*,\s*\d+)*)\]", text or ""):
+        for part in grp.split(","):
+            val = int(part.strip())
+            if val not in out:
+                out.append(val)
+    return out
+
+
 @app.post("/v1/qa/synthesize", dependencies=[Depends(verify_auth)])
 def synthesize(req: SynthesizeRequest) -> dict[str, Any]:
     started = time.perf_counter()
     messages = [
-        {
-            "role": "system",
-            "content": (
-                "Trả lời trực diện, ngắn gọn bằng tiếng Việt (1-3 dòng) chỉ dựa trên phần Bằng chứng. "
-                "Bằng chứng có thể viết bằng tiếng Anh hoặc tiếng Việt; hãy đối chiếu đúng chỉ tiêu và "
-                "BẮT BUỘC trích dẫn NGUYÊN VĂN chuỗi số và đơn vị từ bằng chứng gốc "
-                "(KHÔNG tự làm tròn, KHÔNG quy đổi đơn vị hay viết tắt như đổi '13.217.639.635.987' thành '13,2 nghìn tỷ'). "
-                "Mỗi ý một dòng và BẮT BUỘC gắn mã trích dẫn [1], [2]... đúng với số thứ tự trong ngoặc vuông của Bằng chứng ở cuối dòng. "
-                "KHÔNG dùng [Trang 7] hay bỏ sót mã [1]; ví dụ đúng: "
-                "'Tổng tài sản (Total Resources) là 522.213.704.761 VND [1].' "
-                "Không tự tính toán số liệu mới. "
-                "Với câu hỏi 'tại sao / nguyên nhân': chỉ được nêu nguyên nhân nếu đoạn [LOẠI: VĂN BẢN THUYẾT MINH] "
-                "ghi rõ nguyên nhân và bắt buộc gắn mã trích dẫn [i] trỏ đúng đoạn đó ở mỗi dòng; "
-                "nếu chỉ thấy số liệu tăng/giảm trên [LOẠI: BẢNG SỐ LIỆU] mà không có lời giải thích thì phải trả lời rõ là "
-                "'chưa đủ bằng chứng giải thích nguyên nhân' kèm mã [1]."
-            ),
-        },
+        {"role": "system", "content": _SYNTHESIZE_SYSTEM_PROMPT},
         {
             "role": "user",
             "content": f"Câu hỏi: {req.question}\nBằng chứng:\n{req.evidence}",
         },
     ]
     with _GPU_LOCK:
-        answer, used_model = _run_qa_llm(messages, max_new_tokens=450)
-    answer = _normalize_synthesis_citations(answer, req.evidence)
+        raw_output, used_model = _run_qa_llm(messages, max_new_tokens=512)
+    elapsed = round(time.perf_counter() - started, 3)
+
+    # 1. Check structured sufficiency JSON contract: {"sufficient", "answer", "missing_info", "citations"}
+    synth_obj = _extract_first_json_object(raw_output, required_keys={"sufficient"})
+    if synth_obj is not None:
+        sufficient = bool(synth_obj.get("sufficient", False))
+        missing_info = [
+            str(item).strip()
+            for item in (synth_obj.get("missing_info") or [])
+            if item is not None and str(item).strip()
+        ]
+        raw_ans = str(synth_obj.get("answer") or "").strip()
+        norm_ans = _normalize_synthesis_citations(raw_ans, req.evidence) if raw_ans else ""
+        raw_cites = synth_obj.get("citations")
+        citations: list[int] = []
+        if isinstance(raw_cites, list):
+            for c in raw_cites:
+                if isinstance(c, int) and not isinstance(c, bool) and c not in citations:
+                    citations.append(c)
+                elif isinstance(c, str) and c.strip().isdigit() and int(c.strip()) not in citations:
+                    citations.append(int(c.strip()))
+        if not citations and norm_ans:
+            citations = _extract_citation_ints(norm_ans)
+        if sufficient and norm_ans and not _extract_citation_ints(norm_ans) and citations:
+            cite_suffix = " ".join(f"[{c}]" for c in citations)
+            norm_ans = "\n".join(
+                f"{ln.rstrip('. ')} {cite_suffix}." if ln.strip() else ln
+                for ln in norm_ans.splitlines()
+            )
+        return {
+            "sufficient": sufficient,
+            "answer": norm_ans,
+            "missing_info": missing_info,
+            "citations": citations,
+            "pot": None,
+            "model": used_model,
+            "elapsed_seconds": elapsed,
+        }
+
+    # 2. Support Program-of-Thought JSON if returned
+    pot_payload = _try_extract_server_pot_dict(raw_output)
+    if pot_payload is not None:
+        return {
+            "sufficient": True,
+            "answer": json.dumps(pot_payload, ensure_ascii=False),
+            "missing_info": [],
+            "citations": [],
+            "pot": pot_payload,
+            "model": used_model,
+            "elapsed_seconds": elapsed,
+        }
+
+    # 3. Fallback for plain-text responses
+    answer = _normalize_synthesis_citations(raw_output, req.evidence)
     return {
+        "sufficient": True,
         "answer": answer,
+        "missing_info": [],
+        "citations": _extract_citation_ints(answer),
+        "pot": None,
         "model": used_model,
-        "elapsed_seconds": round(time.perf_counter() - started, 3),
+        "elapsed_seconds": elapsed,
+    }
+
+
+@app.post("/v1/qa/pot", dependencies=[Depends(verify_auth)])
+def synthesize_pot_endpoint(req: SynthesizeRequest) -> dict[str, Any]:
+    started = time.perf_counter()
+    messages = [
+        {"role": "system", "content": _POT_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": f"Câu hỏi: {req.question}\nBằng chứng:\n{req.evidence}",
+        },
+    ]
+    with _GPU_LOCK:
+        raw_output, used_model = _run_qa_llm(messages, max_new_tokens=512)
+    pot_payload = _try_extract_server_pot_dict(raw_output)
+    elapsed = round(time.perf_counter() - started, 3)
+    if pot_payload is not None:
+        return {
+            "sufficient": True,
+            "answer": json.dumps(pot_payload, ensure_ascii=False),
+            "pot": pot_payload,
+            "model": used_model,
+            "elapsed_seconds": elapsed,
+        }
+    answer = _normalize_synthesis_citations(raw_output, req.evidence)
+    return {
+        "sufficient": True,
+        "answer": answer,
+        "pot": None,
+        "model": used_model,
+        "elapsed_seconds": elapsed,
     }
 
 
@@ -954,7 +1221,9 @@ def parse_intent(req: IntentRequest) -> dict[str, Any]:
             "content": (
                 "Trích xuất ý định câu hỏi tài chính thành JSON duy nhất với các khóa: "
                 '{"statement": str|null, "metric_code": str|null, "periods": [str], '
-                '"scope": "separate"|"consolidated"|null, "operation": "lookup"|"growth"|"difference"}. '
+                '"scope": "separate"|"consolidated"|null, '
+                '"operation": "lookup"|"growth"|"difference"|"ratio", '
+                '"denominator_statement": str|null, "denominator_metric_code": str|null}. '
                 "Chỉ chọn statement và metric_code từ danh sách bên dưới; nếu không khớp trả null."
             ),
         },
@@ -965,21 +1234,18 @@ def parse_intent(req: IntentRequest) -> dict[str, Any]:
     ]
     with _GPU_LOCK:
         raw, _ = _run_qa_llm(messages, max_new_tokens=200)
-    match = re.search(r"\{.*\}", raw, re.DOTALL)
-    if not match:
+    parsed = _extract_first_json_object(raw)
+    if not parsed:
         return {"statement": None, "metric_code": None, "periods": [], "operation": "lookup"}
-    try:
-        parsed = json.loads(match.group(0))
-        return parsed if isinstance(parsed, dict) else {}
-    except json.JSONDecodeError:
-        return {"statement": None, "metric_code": None, "periods": [], "operation": "lookup"}
+    return parsed
 
 
 @app.post("/v1/qa/plan_formula", dependencies=[Depends(verify_auth)])
 def plan_formula(req: PlanFormulaRequest) -> dict[str, Any]:
     fact_lines = "\n".join(
-        f"- {f.var}: metric={f.metric!r}, code={f.metric_code or '-'}, stmt={f.statement or '-'}, "
-        f"period={f.period_label or '-'}, unit={f.unit or '-'}, scope={f.scope}, quality={f.quality}"
+        f"- {f.var} (fact_id={f.fact_id}): metric={f.metric!r}, code={f.metric_code or '-'}, "
+        f"stmt={f.statement or '-'}, period={f.period_label or '-'}, unit={f.unit or '-'}, "
+        f"scope={f.scope}, quality={f.quality}"
         for f in req.facts
     )
     messages = [
@@ -988,13 +1254,14 @@ def plan_formula(req: PlanFormulaRequest) -> dict[str, Any]:
             "content": (
                 "Bạn là bộ lập kế hoạch công thức tài chính an toàn (KHÔNG tự tính số). "
                 "Dựa vào danh sách biến dữ kiện f0, f1... được cung cấp, hãy trả về JSON DUY NHẤT theo mẫu:\n"
-                '{"supported": bool, "expression": str|null, "used_vars": [str], '
-                '"result_unit": str, "label": str, "reason": str|null}.\n'
+                '{"sufficient": bool, "formula": str|null, "result_unit": str, '
+                '"used_fact_ids": [str], "missing_info": [str], "explanation": str}.\n'
                 "Quy tắc BẮT BUỘC:\n"
-                "1) expression CHỈ được dùng tên biến trong danh sách (f0, f1...), hằng số thực/nguyên, "
+                "1) formula CHỈ được dùng tên biến trong danh sách (f0, f1...), hằng số thực/nguyên, "
                 "toán tử +, -, *, /, ngoặc () và hàm avg(a, b) hoặc abs(x).\n"
                 "2) KHÔNG trộn dữ kiện khác scope (separate vs consolidated) và KHÔNG chọn fact có quality='needs_review'.\n"
-                "3) Nếu thiếu biến cần thiết hoặc câu hỏi mơ hồ, trả supported=false, expression=null và giải thích trong reason."
+                "3) Nếu thiếu bất kỳ biến/chỉ tiêu thành phần nào để tính công thức, BẮT BUỘC đặt "
+                "sufficient=false, formula=null và liệt kê rõ các thành phần còn thiếu trong missing_info."
             ),
         },
         {
@@ -1003,31 +1270,54 @@ def plan_formula(req: PlanFormulaRequest) -> dict[str, Any]:
         },
     ]
     with _GPU_LOCK:
-        raw, _ = _run_qa_llm(messages, max_new_tokens=260)
+        raw, _ = _run_qa_llm(messages, max_new_tokens=300)
     fallback = {
+        "sufficient": False,
         "supported": False,
+        "formula": None,
         "expression": None,
+        "used_fact_ids": [],
         "used_vars": [],
+        "missing_info": [],
         "result_unit": "%",
+        "explanation": "Không phân tích được công thức JSON hợp lệ từ mô hình.",
         "label": "",
         "reason": "Không phân tích được công thức JSON hợp lệ từ mô hình.",
     }
-    match = re.search(r"\{.*\}", raw, re.DOTALL)
-    if not match:
+    parsed = _extract_first_json_object(raw)
+    if not parsed:
         return fallback
-    try:
-        parsed = json.loads(match.group(0))
-    except json.JSONDecodeError:
-        return fallback
-    if not isinstance(parsed, dict):
-        return fallback
+    sufficient = bool(
+        parsed["sufficient"] if "sufficient" in parsed else parsed.get("supported", False)
+    )
+    raw_formula = parsed.get("formula") if "formula" in parsed else parsed.get("expression")
+    formula_str = raw_formula.strip() if isinstance(raw_formula, str) and raw_formula.strip() else None
+    raw_used = parsed.get("used_fact_ids") if "used_fact_ids" in parsed else parsed.get("used_vars")
+    used_list = [str(v) for v in (raw_used or []) if isinstance(v, str) and v.strip()]
+    missing_list = [
+        str(m).strip() for m in (parsed.get("missing_info") or []) if m is not None and str(m).strip()
+    ]
+    explanation = str(
+        parsed.get("explanation") or parsed.get("label") or parsed.get("reason") or ""
+    ).strip()
+    label = str(parsed.get("label") or (explanation if sufficient else "")).strip()
+    reason = (
+        parsed.get("reason")
+        if isinstance(parsed.get("reason"), str)
+        else ("; ".join(missing_list) if missing_list else (explanation if not sufficient else None))
+    )
     return {
-        "supported": bool(parsed.get("supported", False)),
-        "expression": parsed.get("expression") if isinstance(parsed.get("expression"), str) else None,
-        "used_vars": [str(v) for v in (parsed.get("used_vars") or []) if isinstance(v, str)],
+        "sufficient": sufficient,
+        "supported": sufficient,
+        "formula": formula_str,
+        "expression": formula_str,
+        "used_fact_ids": used_list,
+        "used_vars": used_list,
+        "missing_info": missing_list,
         "result_unit": str(parsed.get("result_unit") or "%"),
-        "label": str(parsed.get("label") or ""),
-        "reason": parsed.get("reason") if isinstance(parsed.get("reason"), str) else None,
+        "explanation": explanation,
+        "label": label,
+        "reason": reason,
     }
 
 
@@ -1050,13 +1340,8 @@ def parse_chart(req: ImageRequest) -> dict[str, Any]:
     ]
     with _GPU_LOCK:
         raw = _run_vlm(messages, images=[image], max_new_tokens=600)
-    match = re.search(r"\{.*\}", raw, re.DOTALL)
-    if not match:
-        return {"title": req.title, "series": []}
-    try:
-        return json.loads(match.group(0))
-    except json.JSONDecodeError:
-        return {"title": req.title, "series": []}
+    parsed = _extract_first_json_object(raw)
+    return parsed if parsed is not None else {"title": req.title, "series": []}
 
 
 @app.post("/v1/table/verify_rows", dependencies=[Depends(verify_auth)])
@@ -1084,15 +1369,9 @@ def verify_table_rows(req: TableVerifyRowsRequest) -> dict[str, Any]:
     ]
     with _GPU_LOCK:
         raw = _run_vlm(messages, images=[image], max_new_tokens=600)
-    match = re.search(r"\{.*\}", raw, re.DOTALL)
-    if not match:
-        return {"items": []}
-    try:
-        parsed = json.loads(match.group(0))
-        if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
-            return parsed
-    except json.JSONDecodeError:
-        pass
+    parsed = _extract_first_json_object(raw)
+    if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+        return parsed
     return {"items": []}
 
 
@@ -1112,7 +1391,9 @@ def rerank(req: RerankRequest) -> dict[str, Any]:
     active_model = os.environ.get("COLAB_RERANK_MODEL", RERANK_MODEL_ID)
     if not req.passages:
         return {"scores": [], "ranked_indices": [], "model": active_model}
-    with _GPU_LOCK:
+    target_device = _STATE.get("reranker_device") or _resolve_rerank_device()
+    active_lock = _RERANK_LOCK if target_device == "cpu" else _GPU_LOCK
+    with active_lock:
         try:
             model = _get_reranker()
             pairs = [(req.query, passage[:1500]) for passage in req.passages]
@@ -1133,7 +1414,21 @@ def rerank(req: RerankRequest) -> dict[str, Any]:
                 )
                 _release_cuda_cache()
                 _ensure_vram_budget(min_free_gb=999.0, keep={"reranker"})
-                raw_scores = _predict(4)
+                try:
+                    raw_scores = _predict(4)
+                except RuntimeError as retry_exc:
+                    if "out of memory" not in str(retry_exc).lower():
+                        raise
+                    logging.getLogger(__name__).warning(
+                        "Reranker CUDA OOM persisted at batch_size=4; migrating reranker to CPU."
+                    )
+                    _release_state_model("reranker")
+                    _release_cuda_cache()
+                    try:
+                        model = _get_reranker(force_cpu=True)
+                    except TypeError:
+                        model = _get_reranker()
+                    raw_scores = _predict(16)
             raw_list = raw_scores.tolist() if hasattr(raw_scores, "tolist") else list(raw_scores)
             scores = [float(s) for s in raw_list]
             if len(scores) != len(req.passages):
@@ -1145,8 +1440,14 @@ def rerank(req: RerankRequest) -> dict[str, Any]:
             logging.getLogger(__name__).exception("Colab rerank failed")
             raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
         finally:
-            _release_cuda_cache()
-    return {"scores": scores, "ranked_indices": ranked, "model": active_model}
+            if (_STATE.get("reranker_device") or target_device) == "cuda":
+                _release_cuda_cache()
+    return {
+        "scores": scores,
+        "ranked_indices": ranked,
+        "model": active_model,
+        "device": _STATE.get("reranker_device") or target_device,
+    }
 
 
 @app.post("/v1/ocr", dependencies=[Depends(verify_auth)])

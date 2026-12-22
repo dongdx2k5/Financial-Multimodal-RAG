@@ -139,6 +139,9 @@ def health() -> dict:
         if service.settings.colab_gpu_url
         else "deterministic",
         "llm_enabled": bool(service.settings.colab_gpu_url),
+        "llm_default_enabled": bool(
+            service.settings.colab_gpu_url and service.settings.colab_qa_llm_enabled
+        ),
         "llm_provider": "colab_gpu" if service.settings.colab_gpu_url else None,
         "colab_configured": bool(service.settings.colab_gpu_url),
         "storage_backend": getattr(service.store, "backend_name", "sqlite_fts5"),
