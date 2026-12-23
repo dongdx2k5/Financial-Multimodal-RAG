@@ -302,31 +302,35 @@ class HybridRetriever:
             compact = fold(chunk.text).replace(" ", "")
             if "noidungtrang" in compact and "thuyetminh" in compact:
                 scores[i] = 0  # A table of contents is not evidence of financial performance.
-        rerank_active = bool(
-            enable_rerank
-            and self.colab_settings is not None
-            and getattr(self.colab_settings, "colab_rerank_enabled", False)
-            and getattr(self.colab_settings, "colab_gpu_url", None)
+        from .reranker import (
+            RerankError,
+            effective_rerank_backend,
+            effective_rerank_candidates,
+            rerank_dispatch,
         )
+
+        rerank_backend = effective_rerank_backend(self.colab_settings) if enable_rerank else "none"
+        rerank_active = rerank_backend != "none"
         cand_limit = top_k
         if rerank_active:
-            cand_limit = max(
-                top_k, int(getattr(self.colab_settings, "colab_rerank_candidates", 20) or 20)
-            )
+            cand_limit = effective_rerank_candidates(self.colab_settings, top_k)
         indices = [int(index) for index in np.argsort(scores)[::-1][:cand_limit] if scores[index] > 0]
         evidence: list[Evidence] = []
         if rerank_active and indices:
-            from .colab_client import ColabGPUError, rerank_passages
-
             passages = [self.chunks[index].text for index in indices]
             try:
-                ranked = rerank_passages(self.colab_settings, query, passages, top_n=top_k)
-            except ColabGPUError as exc:
-                logger.warning("Colab reranker failed; falling back to hybrid ranking: %s", exc)
+                ranked = rerank_dispatch(self.colab_settings, query, passages, top_n=top_k)
+            except RerankError as exc:
+                logger.warning("Reranker (%s) failed; falling back to hybrid ranking: %s", rerank_backend, exc)
                 if rerank_warnings is not None:
-                    rerank_warnings.append(
-                        f"Reranker trên Colab tạm lỗi hoặc bận ({str(exc)[:140]}); đã dùng xếp hạng hybrid cục bộ."
-                    )
+                    if rerank_backend == "colab_gpu":
+                        rerank_warnings.append(
+                            f"Reranker trên Colab tạm lỗi hoặc bận ({str(exc)[:140]}); đã dùng xếp hạng hybrid cục bộ."
+                        )
+                    else:
+                        rerank_warnings.append(
+                            f"Reranker cục bộ ({rerank_backend}) gặp lỗi ({exc}); đã dùng xếp hạng hybrid cục bộ."
+                        )
                 ranked = []
             if ranked:
                 evidence = [

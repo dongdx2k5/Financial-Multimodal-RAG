@@ -52,6 +52,7 @@
   let facts = [];
   let currentAnalysis = null;
   let colabReady = false;
+  let userToggledUseColab = false;
   let viewerState = { docId: null, page: 1, maxPages: 1, chunkId: null, factId: null, zoom: 100 };
   let graphState = { nodes: [], edges: [], positions: {}, panX: 0, panY: 0, scale: 1, dragging: false, lastX: 0, lastY: 0, selected: null };
   const chatHistoryByDoc = new Map();
@@ -168,6 +169,9 @@
       const engineLabel = graphLabel ? `${storageLabel} + ${graphLabel}` : storageLabel;
       el('engine').textContent = `${engineLabel} · ${h.chunks} chunk · ${h.nodes} node`;
       el('engine').className = 'pill ok';
+      if (!userToggledUseColab && typeof h.llm_default_enabled === 'boolean') {
+        el('useColab').checked = h.llm_default_enabled;
+      }
     } catch (e) {
       el('engine').textContent = e.message;
       el('engine').className = 'pill warn';
@@ -211,6 +215,9 @@
     }
   }
   el('refreshHealth').onclick = refreshHealth;
+  el('useColab').addEventListener('change', () => {
+    userToggledUseColab = true;
+  });
 
   // ---- Document list & selection ----
   function renderDocList(selectedId) {
@@ -763,9 +770,16 @@
         evidence_only: hasColabFallbackWarn ? 'Bằng chứng gốc (Colab fallback)' : 'Chỉ có đoạn liên quan',
         needs_clarification: 'Cần làm rõ câu hỏi',
         insufficient_evidence: 'Chưa đủ bằng chứng',
+        insufficient_data: 'Không đủ dữ liệu trong báo cáo',
       };
       el('mode').textContent = statusMap[d.answer_status] || d.mode;
-      el('mode').className = `badge ${d.answer_status === 'answered' ? 'ok' : 'warn'}`;
+      const badgeCls =
+        d.answer_status === 'answered'
+          ? 'ok'
+          : d.answer_status === 'insufficient_data'
+          ? 'err'
+          : 'warn';
+      el('mode').className = `badge ${badgeCls}`;
 
       el('trace').hidden = !(d.steps || []).length;
       el('traceText').textContent = `${(d.steps || []).map((s, i) => `${i + 1}. ${s}`).join('\n')}\nMã xử lý: ${d.reason_code || d.mode}`;

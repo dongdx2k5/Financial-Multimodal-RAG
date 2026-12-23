@@ -7,9 +7,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
-logger = logging.getLogger(__name__)
-
-from .calculator import calculate, evaluate_formula
+from .calculator import _unit_scale, calculate, evaluate_formula
 from .config import Settings
 from .extraction import FinancialFactExtractor
 from .graph import KnowledgeGraph
@@ -18,6 +16,156 @@ from .models import AskResponse, Evidence, FinancialFact
 from .retrieval import HybridRetriever
 from .sqlite_store import FinancialSQLiteStore
 from .storage import atomic_json
+
+logger = logging.getLogger(__name__)
+
+_QUALITATIVE_REASONING_TERMS: tuple[str, ...] = (
+    "tai sao",
+    "vi sao",
+    "nguyen nhan",
+    "rui ro",
+    "trien vong",
+    "phan tich",
+    "danh gia",
+    "nhan xet",
+    "binh luan",
+    "an toan khong",
+    "co an toan",
+    "co tot khong",
+    "co on khong",
+    "suc khoe tai chinh",
+    "xu huong",
+    "bien dong",
+    "dien bien",
+    "chinh sach",
+    "ghi nhan",
+    "khi nao",
+    "dieu kien",
+    "tom tat",
+    "quy dinh",
+    "giai thich",
+)
+
+_MISSING_DATA_ANSWER_PREFIXES: tuple[str, ...] = (
+    "Không tìm thấy chỉ tiêu đúng kỳ",
+    "Không có số liệu đúng ngày",
+    "Phạm vi câu hỏi không khớp",
+    "Chưa có số liệu trích xuất",
+    "Thiếu doanh thu cùng kỳ",
+    "Thiếu lợi nhuận sau thuế",
+    "Thiếu chỉ tiêu mẫu số",
+    "Không đủ các năm cần so sánh",
+    "Báo cáo không đủ ít nhất hai kỳ",
+    "Chỉ có một kỳ số liệu",
+    "Không tìm thấy báo cáo tài chính của mã",
+)
+
+_QUERY_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "la",
+        "bao",
+        "nhieu",
+        "cua",
+        "trong",
+        "nam",
+        "quy",
+        "ky",
+        "thang",
+        "ngay",
+        "tai",
+        "va",
+        "voi",
+        "so",
+        "sanh",
+        "cho",
+        "biet",
+        "hay",
+        "tinh",
+        "toan",
+        "cao",
+        "chinh",
+        "cong",
+        "ty",
+        "doanh",
+        "nghiep",
+        "hop",
+        "nhat",
+        "rieng",
+        "nhu",
+        "the",
+        "nao",
+        "co",
+        "khong",
+        "gi",
+        "vi",
+        "sao",
+        "nguyen",
+        "nhan",
+        "danh",
+        "gia",
+        "xet",
+        "phan",
+        "tich",
+        "xu",
+        "huong",
+        "an",
+        "ve",
+        "tu",
+        "den",
+        "theo",
+        "tren",
+        "duoi",
+        "qua",
+        "do",
+        "boi",
+    }
+)
+
+_GENERIC_METRIC_HEAD_WORDS: frozenset[str] = frozenset(
+    {
+        "chi",
+        "phi",
+        "tai",
+        "san",
+        "no",
+        "von",
+        "loi",
+        "nhuan",
+        "doanh",
+        "thu",
+        "tien",
+        "thue",
+        "tong",
+        "he",
+        "ty",
+        "le",
+        "gia",
+        "tri",
+        "khoan",
+        "muc",
+        "hinh",
+        "ra",
+    }
+)
+
+_DERIVED_COMPOSITE_CONCEPTS: tuple[str, ...] = (
+    "von luu dong",
+    "ebitda",
+    "ebit",
+    "roa",
+    "roe",
+    "ros",
+    "thanh toan",
+    "don bay",
+    "vong quay",
+    "he so",
+    "ty so",
+    "ty le",
+    "ty suat",
+    "ty trong",
+    "bien loi nhuan",
+    "bien lai",
+)
 
 _CALCULATION_RE = re.compile(
     r"(?:\btinh\s+toan\b|\bty\s+le\b|\bty\s+suat\b|\bty\s+trong\b|\bhe\s+so\b"
@@ -32,10 +180,13 @@ _CALCULATION_RE = re.compile(
 def _looks_like_calculation_question(folded_q: str, raw_question: str = "") -> bool:
     if _CALCULATION_RE.search(folded_q):
         return True
-    if "tình " in raw_question.lower() or "tinh hinh" in folded_q or "tinh trang" in folded_q:
+    raw_low = raw_question.lower()
+    if "tình " in raw_low or "vệ tinh" in raw_low or "tinh hinh" in folded_q or "tinh trang" in folded_q:
+        return False
+    if any(ord(ch) > 127 for ch in raw_low) and "tính" not in raw_low:
         return False
     return bool(
-        re.search(r"\btinh\b(?!\s+hinh\b|\s+trang\b)", folded_q)
+        re.search(r"(?<!ve\s)\btinh\b(?!\s+hinh\b|\s+trang\b)", folded_q)
         and (
             re.search(r"\s/\s", folded_q)
             or any(term in folded_q for term in ("bao nhieu", "tang ", "giam ", "gia tri"))
@@ -368,12 +519,17 @@ class FinancialRAGService:
             effective_raw = raw_value if raw_value is not None else (
                 str(value) if value is not None else None
             )
+            effective_note = (
+                recognition_note
+                if recognition_note is not None
+                else ("Đã chỉnh sửa số liệu thủ công." if value is not None else None)
+            )
             updated = self.store.update_fact(
                 fact_id,
                 value=value,
                 raw_value=effective_raw,
                 quality=quality,
-                recognition_note=recognition_note,
+                recognition_note=effective_note,
                 clear_suggestion=clear_suggestion,
             )
             graph_updated = self.graph.update_fact(
@@ -381,7 +537,7 @@ class FinancialRAGService:
                 value=value,
                 raw_value=effective_raw,
                 quality=quality,
-                recognition_note=recognition_note,
+                recognition_note=effective_note,
                 clear_suggestion=clear_suggestion,
             )
             if updated is None:
@@ -398,12 +554,21 @@ class FinancialRAGService:
                     doc_facts = self.graph.get_facts(doc_id)
                 doc_meta = self.store.get_document_metadata(doc_id) or self.graph.get_report(doc_id) or {}
                 prior_verified = {f.id for f in doc_facts if f.quality == "verified"}
+                for item in doc_facts:
+                    if item.quality == "needs_review" and not (
+                        item.id == fact_id and quality == "needs_review"
+                    ):
+                        item.quality = (
+                            "ocr_unverified" if item.extraction_method == "ocr" else "unverified"
+                        )
                 checks = check_facts(
                     doc_facts, accounting_standard=doc_meta.get("accounting_standard")
                 )
                 quality_updates: dict[str, str] = {}
                 for item in doc_facts:
-                    if item.id in prior_verified and item.quality != "needs_review":
+                    if item.id == fact_id and quality == "needs_review":
+                        item.quality = "needs_review"
+                    elif item.id in prior_verified and item.quality != "needs_review":
                         item.quality = "verified"
                     if item.id == updated.id:
                         updated.quality = item.quality
@@ -539,20 +704,43 @@ class FinancialRAGService:
             left = pick_fact(left_document_id, *left_pair)
             right = pick_fact(right_document_id, *right_pair)
             if operation in {"growth", "difference"} and left.period_label == right.period_label:
-                # Cross-report comparison at the same period computes difference safely via ratio/diff.
-                from decimal import Decimal
-
-                a, b = Decimal(str(left.value)), Decimal(str(right.value))
-                if not left.unit or left.unit != right.unit:
-                    raise ValueError("Hai báo cáo khác đơn vị; cần đối chiếu đơn vị trước.")
+                # Cross-report comparison at the same period enforces scope, period_kind, and unit scaling.
                 if "needs_review" in {left.quality, right.quality}:
                     raise ValueError("Có số liệu chưa khớp kiểm tra kế toán.")
+                if left.scope != right.scope:
+                    raise ValueError("Không trộn phạm vi báo cáo hoặc loại kỳ kế toán.")
+                if left.period_kind != right.period_kind:
+                    raise ValueError("Không trộn phạm vi báo cáo hoặc loại kỳ kế toán.")
+                if not left.unit or not right.unit:
+                    raise ValueError("Hai báo cáo thiếu đơn vị; cần đối chiếu đơn vị trước.")
+                left_scale = _unit_scale(left.unit)
+                right_scale = _unit_scale(right.unit)
+                if left.unit == right.unit:
+                    scale_left = Decimal(1)
+                    scale_right = Decimal(1)
+                    diff_unit = left.unit
+                elif left_scale is not None and right_scale is not None:
+                    scale_left = left_scale
+                    scale_right = right_scale
+                    diff_unit = left.unit
+                else:
+                    raise ValueError("Hai báo cáo khác đơn vị; cần đối chiếu đơn vị trước.")
+                raw_a, raw_b = Decimal(str(left.value)), Decimal(str(right.value))
+                if not raw_a.is_finite() or not raw_b.is_finite():
+                    raise ValueError("Số liệu không hữu hạn; cần đối chiếu nguồn.")
+                a, b = raw_a * scale_left, raw_b * scale_right
                 if operation == "difference":
+                    result = (a - b) / scale_left
+                    formula = (
+                        f"{raw_a} - {raw_b}"
+                        if scale_left == scale_right
+                        else f"({a} - {b}) / {scale_left}"
+                    )
                     return {
                         "operation": "difference",
-                        "value": str(a - b),
-                        "formula": f"{a} - {b}",
-                        "unit": left.unit,
+                        "value": str(result),
+                        "formula": formula,
+                        "unit": diff_unit,
                         "facts": [left.model_dump(), right.model_dump()],
                     }
                 if b == 0:
@@ -671,15 +859,656 @@ class FinancialRAGService:
                 "growth_steps": growth_steps,
             }
 
+    def _summarize_document_availability(
+        self, document_id: str | None
+    ) -> tuple[str, set[str], set[int], set[str]]:
+        if not document_id:
+            return "", set(), set(), set()
+        scopes: set[str] = set()
+        years: set[int] = set()
+        period_labels: set[str] = set()
+        for f in self.graph.get_facts(document_id):
+            if f.scope in {"consolidated", "separate"}:
+                scopes.add(f.scope)
+            if f.period is not None:
+                years.add(int(f.period))
+            if f.period_label:
+                period_labels.add(str(f.period_label))
+        for ch in self.retriever.chunks:
+            if ch.document_id != document_id:
+                continue
+            if ch.scope in {"consolidated", "separate"}:
+                scopes.add(ch.scope)
+            if ch.year is not None:
+                years.add(int(ch.year))
+        if hasattr(self.graph, "list_reports"):
+            for rep in self.graph.list_reports():
+                if str(rep.get("id")) == document_id:
+                    if rep.get("scope") in {"consolidated", "separate"}:
+                        scopes.add(str(rep["scope"]))
+                    if rep.get("year") is not None:
+                        years.add(int(rep["year"]))
+        scope_text = (
+            ", ".join(
+                "báo cáo hợp nhất" if s == "consolidated" else "báo cáo riêng"
+                for s in sorted(scopes)
+            )
+            if scopes
+            else "báo cáo đã nạp"
+        )
+        periods_text = (
+            ", ".join(sorted(period_labels))
+            if period_labels
+            else (", ".join(str(y) for y in sorted(years)) if years else "")
+        )
+        summary = f"Tài liệu '{document_id}' hiện có {scope_text}"
+        if periods_text:
+            summary += f" (các kỳ: {periods_text})"
+        summary += "."
+        return summary, scopes, years, period_labels
+
+    @staticmethod
+    def _classify_missing_data_response(resp: AskResponse, avail_summary: str) -> bool:
+        if resp.reason_code == "company_not_found" or any(
+            prefix in (resp.answer or "") for prefix in _MISSING_DATA_ANSWER_PREFIXES
+        ):
+            resp.answer_status = "insufficient_data"
+            resp.reason_code = resp.reason_code or "missing_structured_data"
+            if avail_summary and avail_summary not in resp.answer:
+                resp.answer = f"{resp.answer.rstrip()} {avail_summary}"
+            return True
+        return False
+
+    def _precheck_document_sufficiency(
+        self,
+        *,
+        document_id: str | None,
+        question: str,
+        parsed_query: Any,
+        evidence: list[Evidence],
+        avail_summary: str,
+        scopes: set[str],
+        years: set[int],
+        period_labels: set[str],
+        warnings: list[str],
+        rerank_used: bool,
+        dense_used: bool,
+        effective_use_llm: bool = False,
+    ) -> AskResponse | None:
+        from .financial_tables import fold
+        from .metric_linking import build_metric_catalog, link_metric, normalize_metric_phrase
+
+        # 1. Explicit scope mismatch ("riêng" vs "hợp nhất")
+        if (
+            parsed_query is not None
+            and parsed_query.explicit_scope
+            and not parsed_query.ambiguous_scope
+            and scopes
+            and parsed_query.scope not in scopes
+        ):
+            req_vi = "riêng" if parsed_query.scope == "separate" else "hợp nhất"
+            return AskResponse(
+                answer=(
+                    f"Không đủ dữ liệu trong báo cáo: câu hỏi yêu cầu số liệu báo cáo {req_vi}, "
+                    f"nhưng {avail_summary}"
+                ),
+                evidence=evidence,
+                mode="evidence",
+                answer_status="insufficient_data",
+                reason_code="scope_not_in_document",
+                warnings=warnings,
+            )
+
+        ev_blob = fold(" ".join(ev.text for ev in evidence))
+
+        # 2. Requested reporting period / year does not exist in document facts or retrieved evidence
+        if parsed_query is not None and parsed_query.period is not None:
+            p = parsed_query.period
+            year_in_facts = p.year in years
+            year_in_ev = bool(re.search(rf"(?<!\d){p.year}(?!\d)", ev_blob))
+            if (years or period_labels or evidence) and not year_in_facts and not year_in_ev:
+                return AskResponse(
+                    answer=(
+                        f"Không đủ dữ liệu trong báo cáo: kỳ '{p.raw_text}' (năm {p.year}) "
+                        f"không tồn tại trong tài liệu. {avail_summary}"
+                    ),
+                    evidence=evidence,
+                    mode="evidence",
+                    answer_status="insufficient_data",
+                    reason_code="period_not_in_document",
+                    warnings=warnings,
+                )
+            if p.kind in {"quarter", "half_year", "nine_months", "date"} and period_labels:
+                cand_labels = (
+                    set(p.flow_labels) | set(p.instant_end_labels) | set(p.instant_start_labels)
+                )
+                if not (cand_labels & period_labels):
+                    sub_in_ev = False
+                    if p.kind == "quarter" and p.quarter is not None:
+                        q = p.quarter
+                        roman = {1: "i", 2: "ii", 3: "iii", 4: "iv"}.get(q, str(q))
+                        mmdd = {1: "31[/-]0?3", 2: "30[/-]0?6", 3: "30[/-]0?9", 4: "31[/-]12"}.get(
+                            q, ""
+                        )
+                        sub_in_ev = bool(
+                            re.search(rf"\b(?:q\s*{q}|quy\s*(?:{q}|{roman}))\b", ev_blob)
+                            or (mmdd and re.search(rf"\b{mmdd}[/-]{p.year}\b", ev_blob))
+                        )
+                    elif p.kind == "half_year":
+                        sub_in_ev = bool(
+                            re.search(
+                                r"\b(?:6\s*thang|6t\d*|ban\s*nien|nua\s*dau\s*nam|h1|30[/-]0?6)\b",
+                                ev_blob,
+                            )
+                        )
+                    elif p.kind == "nine_months":
+                        sub_in_ev = bool(
+                            re.search(r"\b(?:9\s*thang|9t\d*|9m|30[/-]0?9)\b", ev_blob)
+                        )
+                    elif p.kind == "date" and p.iso_date:
+                        parts = p.iso_date.split("-")
+                        if len(parts) == 3:
+                            yyyy, mm, dd = parts
+                            sub_in_ev = (
+                                p.iso_date in ev_blob
+                                or bool(
+                                    re.search(
+                                        rf"\b0?{int(dd)}[/-]0?{int(mm)}[/-]{yyyy}\b", ev_blob
+                                    )
+                                )
+                            )
+                    if not sub_in_ev:
+                        return AskResponse(
+                            answer=(
+                                f"Không đủ dữ liệu trong báo cáo: kỳ '{p.raw_text}' "
+                                f"không có trong tài liệu. {avail_summary}"
+                            ),
+                            evidence=evidence,
+                            mode="evidence",
+                            answer_status="insufficient_data",
+                            reason_code="period_not_in_document",
+                            warnings=warnings,
+                        )
+
+        if not evidence:
+            return None
+
+        # 3. Low retrieval/reranker relevance & zero matching FinancialFact
+        folded_q = fold(question)
+        is_calc_q = _looks_like_calculation_question(folded_q, question)
+        norm_q_str = normalize_metric_phrase(question)
+        q_content_toks = {
+            t
+            for t in re.findall(r"[a-z0-9]+", norm_q_str)
+            if len(t) >= 2 and t not in _QUERY_STOPWORDS and not t.isdigit()
+        }
+        distinctive_q_toks = q_content_toks - _GENERIC_METRIC_HEAD_WORDS
+
+        has_matching_fact = False
+        has_any_doc_facts = False
+        if document_id:
+            with self.lock:
+                doc_facts = self.graph.get_facts(document_id)
+                has_any_doc_facts = bool(doc_facts)
+                if doc_facts and parsed_query is not None and parsed_query.normalized_metric_query:
+                    candidates, _ = build_metric_catalog(
+                        self, document_id, ticker=parsed_query.ticker
+                    )
+                    db_candidates = [c for c in candidates if c.in_db]
+                    linked = link_metric(
+                        parsed_query.normalized_metric_query, db_candidates, threshold=0.72
+                    )[:1]
+                    if linked:
+                        has_matching_fact = True
+                if not has_matching_fact and doc_facts and distinctive_q_toks:
+                    for f in doc_facts:
+                        f_toks = set(
+                            re.findall(r"[a-z0-9]+", normalize_metric_phrase(f.metric))
+                        ) - _GENERIC_METRIC_HEAD_WORDS
+                        if distinctive_q_toks & f_toks:
+                            has_matching_fact = True
+                            break
+
+        # Derived composite financial concepts (e.g., Vốn lưu động, EBITDA, ROA/ROE) are checked by plan_formula
+        is_composite_concept = any(term in folded_q for term in _DERIVED_COMPOSITE_CONCEPTS)
+        if is_calc_q and is_composite_concept and has_any_doc_facts:
+            return None
+
+        max_score = max((float(ev.score) for ev in evidence), default=0.0)
+        ev_toks = set(re.findall(r"[a-z0-9]+", normalize_metric_phrase(ev_blob)))
+        content_overlap = len(q_content_toks & ev_toks)
+        distinctive_overlap = len(distinctive_q_toks & ev_toks)
+
+        low_conf = not has_matching_fact and (
+            (rerank_used and max_score < -1.5)
+            or (not rerank_used and max_score < 0.08)
+            or (not dense_used and bool(q_content_toks) and content_overlap == 0)
+            or (
+                effective_use_llm
+                and not dense_used
+                and bool(distinctive_q_toks)
+                and distinctive_overlap == 0
+            )
+        )
+
+        if low_conf:
+            missing_target = (
+                parsed_query.metric_query
+                if (parsed_query is not None and parsed_query.metric_query)
+                else question.strip()
+            )
+            return AskResponse(
+                answer=(
+                    f"Không đủ dữ liệu trong báo cáo: không tìm thấy chỉ tiêu hoặc thông tin "
+                    f"liên quan tới '{missing_target}'. {avail_summary}"
+                ),
+                evidence=evidence,
+                mode="evidence",
+                answer_status="insufficient_data",
+                reason_code="low_retrieval_confidence",
+                warnings=warnings,
+            )
+        return None
+
+    @staticmethod
+    def _select_planner_candidate_facts(
+        all_doc_facts: list[FinancialFact],
+        folded_q: str,
+        parsed_query: Any,
+    ) -> list[FinancialFact]:
+        from .financial_tables import fold
+        from .metric_linking import normalize_metric_phrase
+
+        valid = [f for f in all_doc_facts if f.quality != "needs_review"] or list(all_doc_facts)
+        avail_scopes = {f.scope for f in valid if f.scope in {"consolidated", "separate"}}
+        if (
+            parsed_query is not None
+            and parsed_query.explicit_scope
+            and parsed_query.scope in avail_scopes
+        ):
+            scoped = [f for f in valid if f.scope == parsed_query.scope]
+        elif "consolidated" in avail_scopes and len(avail_scopes) > 1:
+            scoped = [f for f in valid if f.scope == "consolidated"]
+        else:
+            scoped = valid
+
+        q_tokens = {
+            tok
+            for tok in re.findall(r"\w+", f"{folded_q} {normalize_metric_phrase(folded_q)}")
+            if len(tok) >= 2
+        }
+        main_scored: list[tuple[int, int, FinancialFact]] = []
+        extra_scored: list[tuple[int, int, FinancialFact]] = []
+        for idx_f, fact in enumerate(scoped):
+            f_tokens = set(re.findall(r"\w+", fold(fact.metric)))
+            if fact.period_label:
+                f_tokens.update(re.findall(r"\w+", fold(fact.period_label)))
+            overlap = len(q_tokens & f_tokens)
+            verified_bonus = 2 if fact.quality != "needs_review" else -5
+            item = (overlap * 3 + verified_bonus, -idx_f, fact)
+            if fact.statement in {"balance", "income", "cashflow"}:
+                main_scored.append(item)
+            else:
+                extra_scored.append(item)
+        main_scored.sort(key=lambda it: (-it[0], -it[1]))
+        extra_scored.sort(key=lambda it: (-it[0], -it[1]))
+        # Send the ENTIRE main financial statements catalog (plus top relevant note table/chart facts)
+        # so multi-step formulas never drop required components and missing variables are detected reliably.
+        selected = [it[2] for it in main_scored[:120]]
+        remaining_budget = max(0, 150 - len(selected))
+        if remaining_budget:
+            selected.extend(it[2] for it in extra_scored[: min(40, remaining_budget)])
+        return selected
+
+    def _prepare_compute_then_synthesize(
+        self,
+        document_id: str,
+        question: str,
+        parsed_query: Any,
+        evidence: list[Evidence],
+    ) -> tuple[list[Evidence], list[str], set[str]]:
+        """Pre-compute local Decimal metrics/ratios & expand 1-hop EXPLAINED_BY notes for reasoning."""
+        from .answers import decimal_vi, matches_numeric_source, number, safe_quantize_str
+        from .financial_tables import fold
+        from .metric_linking import build_metric_catalog, link_metric, normalize_metric_phrase
+
+        computed_lines: list[str] = []
+        precomputed_numbers: set[str] = set()
+
+        def _record_decimal(dec_val: Decimal, unit: str | None) -> None:
+            if not dec_val.is_finite():
+                return
+            precomputed_numbers.add(str(dec_val))
+            precomputed_numbers.add(safe_quantize_str(dec_val))
+            sc = _unit_scale(unit)
+            if sc is not None:
+                scaled = dec_val * sc
+                precomputed_numbers.add(str(scaled))
+                precomputed_numbers.add(safe_quantize_str(scaled))
+
+        with self.lock:
+            chunk_map = {c.id: c for c in self.retriever.chunks if c.document_id == document_id}
+            valid_facts = [
+                f
+                for f in self.graph.get_facts(document_id)
+                if f.quality != "needs_review"
+                and f.unit
+                and f.scope in {"consolidated", "separate"}
+                and f.period_label
+                and f.period is not None
+                and f.chunk_id in chunk_map
+                and matches_numeric_source(f, chunk_map[f.chunk_id])
+            ]
+            if not valid_facts:
+                if self.settings.graph_expand_context and evidence:
+                    evidence = self.retriever.expand_with_graph_context(
+                        evidence, document_id=document_id, max_extra=3
+                    )
+                return evidence, [], set()
+
+            avail_scopes = {f.scope for f in valid_facts}
+            if (
+                parsed_query is not None
+                and parsed_query.explicit_scope
+                and parsed_query.scope in avail_scopes
+            ):
+                scoped_facts = [f for f in valid_facts if f.scope == parsed_query.scope]
+            elif "consolidated" in avail_scopes:
+                scoped_facts = [f for f in valid_facts if f.scope == "consolidated"]
+            else:
+                scoped_facts = valid_facts
+
+            norm_q = normalize_metric_phrase(question)
+            folded_q = fold(question)
+            q_toks = {
+                t
+                for t in re.findall(r"[a-z0-9]+", norm_q)
+                if len(t) >= 2 and t not in _QUERY_STOPWORDS and not t.isdigit()
+            }
+
+            leverage_intent = any(
+                k in norm_q or k in folded_q
+                for k in (
+                    "no",
+                    "von chu so huu",
+                    "don bay",
+                    "an toan",
+                    "suc khoe",
+                    "thanh toan",
+                    "rui ro",
+                    "co cau nguon von",
+                )
+            )
+            profit_intent = any(
+                k in norm_q or k in folded_q
+                for k in (
+                    "loi nhuan",
+                    "doanh thu",
+                    "bien",
+                    "hieu qua",
+                    "sinh loi",
+                    "suc khoe",
+                    "xu huong",
+                    "ket qua kinh doanh",
+                )
+            )
+
+            target_keys: set[tuple[str, str]] = set()
+            if leverage_intent:
+                target_keys.update(
+                    {
+                        ("balance", "100"),
+                        ("balance", "270"),
+                        ("balance", "280"),
+                        ("balance", "300"),
+                        ("balance", "310"),
+                        ("balance", "400"),
+                    }
+                )
+            if profit_intent:
+                target_keys.update({("income", "10"), ("income", "20"), ("income", "60")})
+
+            if parsed_query is not None and parsed_query.normalized_metric_query:
+                candidates, _ = build_metric_catalog(
+                    self, document_id, ticker=parsed_query.ticker
+                )
+                for lm in link_metric(
+                    parsed_query.normalized_metric_query, candidates, threshold=0.60
+                )[:4]:
+                    if lm.candidate.metric_code:
+                        target_keys.add((lm.candidate.statement, str(lm.candidate.metric_code)))
+
+            ev_chunk_ids = {ev.chunk_id for ev in evidence}
+            matched_facts: list[FinancialFact] = []
+            seen_fact_ids: set[str] = set()
+            for f in scoped_facts:
+                key = (f.statement, str(f.metric_code or ""))
+                f_toks = {
+                    t
+                    for t in re.findall(r"[a-z0-9]+", normalize_metric_phrase(f.metric))
+                    if len(t) >= 2 and t not in _QUERY_STOPWORDS
+                }
+                if (
+                    key in target_keys
+                    or bool(q_toks and (q_toks & f_toks))
+                    or (f.chunk_id in ev_chunk_ids and len(matched_facts) < 8)
+                ) and f.id not in seen_fact_ids:
+                    seen_fact_ids.add(f.id)
+                    matched_facts.append(f)
+
+            # Ensure supporting chunks of matched facts are in evidence, then expand 1-hop EXPLAINED_BY notes.
+            added_chunks = 0
+            for f in matched_facts:
+                if f.chunk_id not in ev_chunk_ids and f.chunk_id in chunk_map and added_chunks < 4:
+                    evidence = [*evidence, self.retriever._build_evidence(chunk_map[f.chunk_id], 0.55)]
+                    ev_chunk_ids.add(f.chunk_id)
+                    added_chunks += 1
+
+            evidence = self.retriever.expand_with_graph_context(
+                evidence, document_id=document_id, max_extra=4
+            )
+            cid_to_cite = {ev.chunk_id: idx for idx, ev in enumerate(evidence, 1)}
+
+            # Group matched facts by metric and sort newest period first
+            groups: dict[tuple[str, str], list[FinancialFact]] = {}
+            for f in matched_facts:
+                gkey = (f.statement, str(f.metric_code or fold(f.metric)))
+                groups.setdefault(gkey, []).append(f)
+
+            for gkey, gfacts in list(groups.items())[:8]:
+                gfacts.sort(key=lambda x: x.period_label or "", reverse=True)
+                dedup_periods: list[FinancialFact] = []
+                seen_pl: set[str] = set()
+                for gf in gfacts:
+                    if gf.period_label and gf.period_label not in seen_pl:
+                        seen_pl.add(gf.period_label)
+                        dedup_periods.append(gf)
+                for gf in dedup_periods[:2]:
+                    cite = cid_to_cite.get(gf.chunk_id)
+                    cite_tag = f" [{cite}]" if cite else ""
+                    code_str = f" (mã {gf.metric_code})" if gf.metric_code else ""
+                    computed_lines.append(
+                        f"- Dữ kiện gốc: {gf.metric}{code_str} — kỳ {gf.period_label}: "
+                        f"{number(gf.value)} {gf.unit}{cite_tag}"
+                    )
+                    _record_decimal(Decimal(str(gf.value)), gf.unit)
+
+                if len(dedup_periods) >= 2:
+                    curr, prev = dedup_periods[0], dedup_periods[1]
+                    if curr.period_kind == prev.period_kind:
+                        c1 = cid_to_cite.get(curr.chunk_id)
+                        c2 = cid_to_cite.get(prev.chunk_id)
+                        cites = " ".join(f"[{c}]" for c in dict.fromkeys([c1, c2]) if c)
+                        cite_suffix = f" {cites}" if cites else ""
+                        try:
+                            diff_res = calculate("difference", curr, prev)
+                            d_val = Decimal(diff_res["value"])
+                            _record_decimal(d_val, diff_res["unit"])
+                            sign_p = "+" if d_val > 0 else ""
+                            computed_lines.append(
+                                f"- Chênh lệch {curr.metric} ({curr.period_label} so với {prev.period_label}): "
+                                f"{sign_p}{decimal_vi(d_val)} {diff_res['unit']}{cite_suffix}"
+                            )
+                            if Decimal(str(prev.value)) > 0:
+                                gr_res = calculate("growth", curr, prev)
+                                g_val = Decimal(gr_res["value"])
+                                _record_decimal(g_val, "%")
+                                g_sign = "+" if g_val > 0 else ""
+                                computed_lines.append(
+                                    f"- Tăng trưởng {curr.metric} ({curr.period_label} so với {prev.period_label}): "
+                                    f"{g_sign}{decimal_vi(g_val)} %{cite_suffix}"
+                                )
+                        except ValueError:
+                            pass
+
+            def _latest_fact(
+                stmt: str, codes: set[str], period_lbl: str | None = None
+            ) -> FinancialFact | None:
+                cands = [
+                    f
+                    for f in scoped_facts
+                    if f.statement == stmt
+                    and str(f.metric_code or "") in codes
+                    and (period_lbl is None or f.period_label == period_lbl)
+                ]
+                if not cands:
+                    return None
+                cands.sort(key=lambda x: x.period_label or "", reverse=True)
+                return cands[0]
+
+            def _ensure_cited(fact: FinancialFact) -> int | None:
+                nonlocal evidence
+                if fact.chunk_id not in cid_to_cite and fact.chunk_id in chunk_map:
+                    evidence = [
+                        *evidence,
+                        self.retriever._build_evidence(chunk_map[fact.chunk_id], 0.50),
+                    ]
+                    cid_to_cite[fact.chunk_id] = len(evidence)
+                return cid_to_cite.get(fact.chunk_id)
+
+            # Pre-compute key financial ratios with evaluate_formula using Decimal
+            if leverage_intent:
+                f_debt = _latest_fact("balance", {"300"})
+                if f_debt is not None:
+                    f_eq = _latest_fact("balance", {"400"}, f_debt.period_label)
+                    if f_eq is not None and Decimal(str(f_eq.value)) > 0:
+                        try:
+                            de_times = evaluate_formula(
+                                "f_debt / f_eq",
+                                {f_debt.id: f_debt, f_eq.id: f_eq},
+                                result_unit="lần",
+                                var_to_fact_id={"f_debt": f_debt.id, "f_eq": f_eq.id},
+                            )
+                            de_pct = evaluate_formula(
+                                "f_debt / f_eq * 100",
+                                {f_debt.id: f_debt, f_eq.id: f_eq},
+                                result_unit="%",
+                                var_to_fact_id={"f_debt": f_debt.id, "f_eq": f_eq.id},
+                            )
+                            v_times = Decimal(de_times["value"])
+                            v_pct = Decimal(de_pct["value"])
+                            _record_decimal(v_times, "lần")
+                            _record_decimal(v_pct, "%")
+                            c1, c2 = _ensure_cited(f_debt), _ensure_cited(f_eq)
+                            ct = " ".join(f"[{c}]" for c in dict.fromkeys([c1, c2]) if c)
+                            computed_lines.append(
+                                f"- Hệ số Nợ phải trả / Vốn chủ sở hữu (kỳ {f_debt.period_label}): "
+                                f"{decimal_vi(v_times)} lần (tương đương {decimal_vi(v_pct)} %) {ct}".rstrip()
+                            )
+                        except ValueError:
+                            pass
+                    f_assets = _latest_fact("balance", {"280", "270"}, f_debt.period_label)
+                    if (
+                        f_assets is not None
+                        and Decimal(str(f_assets.value)) > 0
+                        and ("tong" in fold(f_assets.metric) or str(f_assets.metric_code) == "280")
+                    ):
+                        try:
+                            da_pct = evaluate_formula(
+                                "f_debt / f_assets * 100",
+                                {f_debt.id: f_debt, f_assets.id: f_assets},
+                                result_unit="%",
+                                var_to_fact_id={"f_debt": f_debt.id, "f_assets": f_assets.id},
+                            )
+                            v_da = Decimal(da_pct["value"])
+                            _record_decimal(v_da, "%")
+                            c1, c2 = _ensure_cited(f_debt), _ensure_cited(f_assets)
+                            ct = " ".join(f"[{c}]" for c in dict.fromkeys([c1, c2]) if c)
+                            computed_lines.append(
+                                f"- Tỷ trọng Nợ phải trả / Tổng tài sản (kỳ {f_debt.period_label}): "
+                                f"{decimal_vi(v_da)} % {ct}".rstrip()
+                            )
+                        except ValueError:
+                            pass
+
+                f_ca = _latest_fact("balance", {"100"})
+                if f_ca is not None:
+                    f_cl = _latest_fact("balance", {"310"}, f_ca.period_label)
+                    if f_cl is not None and Decimal(str(f_cl.value)) > 0:
+                        try:
+                            cr_res = evaluate_formula(
+                                "f_ca / f_cl",
+                                {f_ca.id: f_ca, f_cl.id: f_cl},
+                                result_unit="lần",
+                                var_to_fact_id={"f_ca": f_ca.id, "f_cl": f_cl.id},
+                            )
+                            wc_res = evaluate_formula(
+                                "f_ca - f_cl",
+                                {f_ca.id: f_ca, f_cl.id: f_cl},
+                                result_unit=f_ca.unit,
+                                var_to_fact_id={"f_ca": f_ca.id, "f_cl": f_cl.id},
+                            )
+                            v_cr = Decimal(cr_res["value"])
+                            v_wc = Decimal(wc_res["value"])
+                            _record_decimal(v_cr, "lần")
+                            _record_decimal(v_wc, wc_res["unit"])
+                            c1, c2 = _ensure_cited(f_ca), _ensure_cited(f_cl)
+                            ct = " ".join(f"[{c}]" for c in dict.fromkeys([c1, c2]) if c)
+                            computed_lines.append(
+                                f"- Hệ số thanh toán hiện hành TSNH / Nợ ngắn hạn (kỳ {f_ca.period_label}): "
+                                f"{decimal_vi(v_cr)} lần; Vốn lưu động ròng: {decimal_vi(v_wc)} {wc_res['unit']} {ct}".rstrip()
+                            )
+                        except ValueError:
+                            pass
+
+            if profit_intent:
+                f_rev = _latest_fact("income", {"10"})
+                if f_rev is not None and Decimal(str(f_rev.value)) > 0:
+                    for code_m, label_m in (("20", "Biên lợi nhuận gộp"), ("60", "Biên lợi nhuận ròng (ROS)")):
+                        f_num = _latest_fact("income", {code_m}, f_rev.period_label)
+                        if f_num is not None:
+                            try:
+                                m_res = evaluate_formula(
+                                    "f_num / f_rev * 100",
+                                    {f_num.id: f_num, f_rev.id: f_rev},
+                                    result_unit="%",
+                                    var_to_fact_id={"f_num": f_num.id, "f_rev": f_rev.id},
+                                )
+                                v_m = Decimal(m_res["value"])
+                                _record_decimal(v_m, "%")
+                                c1, c2 = _ensure_cited(f_num), _ensure_cited(f_rev)
+                                ct = " ".join(f"[{c}]" for c in dict.fromkeys([c1, c2]) if c)
+                                computed_lines.append(
+                                    f"- {label_m} (kỳ {f_rev.period_label}): {decimal_vi(v_m)} % {ct}".rstrip()
+                                )
+                            except ValueError:
+                                pass
+
+        return evidence, computed_lines, precomputed_numbers
+
     def ask(
         self,
         question: str,
         top_k: int | None = None,
         document_id: str | None = None,
-        use_llm: bool = False,
+        use_llm: bool | None = None,
         document_ids: list[str] | None = None,
     ) -> AskResponse:
         warnings: list[str] = []
+        explicit_use_llm = use_llm is True
+        effective_use_llm = (
+            self.settings.llm_default_enabled if use_llm is None else bool(use_llm)
+        )
         target_k = top_k or self.settings.retrieval_top_k
         backend_name = getattr(self.store, "backend_name", "sqlite_fts5")
         lexical_label = (
@@ -692,9 +1521,15 @@ class FinancialRAGService:
             if getattr(self.graph, "backend_name", "networkx") == "neo4j"
             else "Knowledge Graph"
         )
-        evidence = []
+        evidence: list[Evidence] = []
         needs_remote_dense = False
-        needs_remote_rerank = False
+        active_rerank_backend = "none"
+        rerank_used = False
+        dense_used = False
+        avail_summary = ""
+        doc_scopes: set[str] = set()
+        doc_years: set[int] = set()
+        doc_period_labels: set[str] = set()
         with self.lock:
             from .answers import (
                 INTENTS,
@@ -705,9 +1540,20 @@ class FinancialRAGService:
                 matches_numeric_source,
                 multi_document_answer,
                 number,
+                safe_quantize_str,
                 structured_table_or_chart_answer,
             )
             from .financial_tables import fold
+            from .metric_linking import (
+                resolve_target_document,
+                structured_metric_linking_answer,
+            )
+            from .reranker import (
+                RerankError,
+                effective_rerank_backend,
+                effective_rerank_candidates,
+                rerank_dispatch,
+            )
 
             reports = {chunk.document_id for chunk in self.retriever.chunks}
             if document_ids:
@@ -730,11 +1576,20 @@ class FinancialRAGService:
                 if multi_targets and len(multi_targets) >= 2:
                     multi_res = multi_document_answer(self, question, multi_targets)
                     if multi_res is not None:
-                        if use_llm:
+                        if explicit_use_llm:
                             multi_res.warnings.append(
                                 "Đã bỏ qua use_llm: câu hỏi so sánh/chuỗi thời gian được giải bằng quy tắc và phép tính Decimal cục bộ."
                             )
                         return multi_res
+            resolved_doc_id, parsed_query, doc_err = resolve_target_document(
+                self, question, document_id
+            )
+            if doc_err is not None:
+                self._classify_missing_data_response(doc_err, "")
+                doc_err.warnings = [*warnings, *doc_err.warnings]
+                return doc_err
+            if not document_id and resolved_doc_id:
+                document_id = resolved_doc_id
             if not document_id and len(reports) == 1:
                 document_id = next(iter(reports))
             if not document_id and len(reports) > 1:
@@ -755,9 +1610,17 @@ class FinancialRAGService:
                     reason_code="document_not_indexed",
                     warnings=warnings,
                 )
+            avail_summary, doc_scopes, doc_years, doc_period_labels = (
+                self._summarize_document_availability(document_id)
+            )
             exact = factual_answer(self, question, document_id)
-            if exact:
-                if use_llm:
+            if exact and not (
+                effective_use_llm
+                and self.settings.colab_gpu_url
+                and exact.mode == "evidence"
+                and "Nền âm" in exact.answer
+            ):
+                if explicit_use_llm:
                     exact.warnings.append(
                         "Đã bỏ qua use_llm: câu hỏi số liệu được giải bằng quy tắc, phép tính và trích dẫn cục bộ."
                     )
@@ -766,7 +1629,9 @@ class FinancialRAGService:
                     exact.reason_code = (
                         "supported_calculation" if exact.mode == "calculation" else "supported_fact"
                     )
-                elif exact.answer_status == "evidence_only":
+                elif exact.answer_status == "evidence_only" and not self._classify_missing_data_response(
+                    exact, avail_summary
+                ):
                     exact.answer_status = "insufficient_evidence"
                     exact.reason_code = exact.reason_code or "fact_validation_failed"
                 if not exact.steps:
@@ -781,6 +1646,31 @@ class FinancialRAGService:
                         else "Dừng trả lời vì chưa vượt qua điều kiện kiểm tra.",
                     ]
                 return exact
+            linked_structured = structured_metric_linking_answer(
+                self,
+                question,
+                document_id,
+                parsed_query=parsed_query,
+            )
+            if linked_structured is not None:
+                if explicit_use_llm and linked_structured.mode == "structured":
+                    linked_structured.warnings.append(
+                        "Đã bỏ qua use_llm: câu hỏi số liệu được giải trực tiếp từ bảng fact có cấu trúc (Metric Linking)."
+                    )
+                if linked_structured.mode == "structured":
+                    linked_structured.answer_status = "answered"
+                    linked_structured.reason_code = (
+                        linked_structured.reason_code or "structured_metric_linked"
+                    )
+                elif (
+                    linked_structured.answer_status == "evidence_only"
+                    and not self._classify_missing_data_response(linked_structured, avail_summary)
+                ):
+                    linked_structured.answer_status = "insufficient_evidence"
+                    linked_structured.reason_code = (
+                        linked_structured.reason_code or "fact_validation_failed"
+                    )
+                return linked_structured
             table_or_chart = structured_table_or_chart_answer(self, question, document_id)
             if table_or_chart:
                 return table_or_chart
@@ -790,13 +1680,12 @@ class FinancialRAGService:
                 and self.settings.colab_gpu_url
                 and (self.retriever.embeddings or has_vector_store)
             )
-            needs_remote_rerank = bool(
-                self.settings.colab_rerank_enabled and self.settings.colab_gpu_url
-            )
-            if not needs_remote_dense and not needs_remote_rerank:
+            active_rerank_backend = effective_rerank_backend(self.settings)
+            needs_unlocked_rerank = active_rerank_backend != "none"
+            if not needs_remote_dense and not needs_unlocked_rerank:
                 evidence = self.retriever.search(question, target_k, document_id)
 
-        if needs_remote_dense or needs_remote_rerank:
+        if needs_remote_dense or active_rerank_backend != "none":
             precomputed_vec: list[float] | None = None
             if needs_remote_dense:
                 try:
@@ -805,11 +1694,12 @@ class FinancialRAGService:
                     q_vecs = embed_texts(self.settings, [question])
                     if q_vecs:
                         precomputed_vec = q_vecs[0]
+                        dense_used = True
                 except ColabGPUError:
                     precomputed_vec = None
             cand_k = (
-                max(target_k, self.settings.colab_rerank_candidates)
-                if needs_remote_rerank
+                effective_rerank_candidates(self.settings, target_k)
+                if active_rerank_backend != "none"
                 else target_k
             )
             with self.lock:
@@ -820,25 +1710,29 @@ class FinancialRAGService:
                     enable_dense=precomputed_vec is not None,
                     dense_query_vector=precomputed_vec,
                     enable_rerank=False,
-                    enable_graph_expand=None if not needs_remote_rerank else False,
+                    enable_graph_expand=None if active_rerank_backend == "none" else False,
                 )
-            if needs_remote_rerank and evidence:
-                from .colab_client import ColabGPUError, rerank_passages
-
+            if active_rerank_backend != "none" and evidence:
                 try:
-                    ranked = rerank_passages(
+                    ranked = rerank_dispatch(
                         self.settings,
                         question,
                         [item.text for item in evidence],
                         top_n=target_k,
                     )
-                except ColabGPUError as exc:
-                    logger.warning("Colab reranker failed; falling back to local hybrid ranking: %s", exc)
-                    warnings.append(
-                        f"Reranker trên Colab tạm lỗi hoặc bận ({str(exc)[:140]}); đã dùng xếp hạng hybrid cục bộ."
-                    )
+                except RerankError as exc:
+                    logger.warning("Reranker (%s) failed; falling back to local hybrid ranking: %s", active_rerank_backend, exc)
+                    if active_rerank_backend == "colab_gpu":
+                        warnings.append(
+                            f"Reranker trên Colab tạm lỗi hoặc bận ({str(exc)[:140]}); đã dùng xếp hạng hybrid cục bộ."
+                        )
+                    else:
+                        warnings.append(
+                            f"Reranker cục bộ ({active_rerank_backend}) gặp lỗi ({exc}); đã dùng xếp hạng hybrid cục bộ."
+                        )
                     ranked = []
                 if ranked:
+                    rerank_used = True
                     evidence = [
                         evidence[pos].model_copy(update={"score": float(rscore)})
                         for pos, rscore in ranked[:target_k]
@@ -851,10 +1745,39 @@ class FinancialRAGService:
                             evidence, document_id=document_id, max_extra=2
                         )
 
+        precheck_resp = self._precheck_document_sufficiency(
+            document_id=document_id,
+            question=question,
+            parsed_query=parsed_query,
+            evidence=evidence,
+            avail_summary=avail_summary,
+            scopes=doc_scopes,
+            years=doc_years,
+            period_labels=doc_period_labels,
+            warnings=warnings,
+            rerank_used=rerank_used,
+            dense_used=dense_used,
+            effective_use_llm=effective_use_llm,
+        )
+        if precheck_resp is not None:
+            return precheck_resp
+
         if not evidence:
-            if use_llm and not self.settings.colab_gpu_url:
+            if explicit_use_llm and not self.settings.colab_gpu_url:
                 warnings.append(
                     "Đã bỏ qua use_llm: chưa cấu hình COLAB_GPU_URL, chỉ trả kết quả cục bộ."
+                )
+            if reports:
+                return AskResponse(
+                    answer=(
+                        f"Không đủ dữ liệu trong báo cáo: không tìm thấy đoạn trích phù hợp "
+                        f"cho câu hỏi. {avail_summary}"
+                    ),
+                    evidence=[],
+                    mode="evidence",
+                    answer_status="insufficient_data",
+                    reason_code="no_matching_evidence",
+                    warnings=warnings,
                 )
             return AskResponse(
                 answer="Chưa tìm thấy bằng chứng phù hợp trong chỉ mục. Hãy nạp báo cáo trước.",
@@ -865,61 +1788,41 @@ class FinancialRAGService:
                 warnings=warnings,
             )
 
-        if use_llm and self.settings.colab_gpu_url:
+        if effective_use_llm and self.settings.colab_gpu_url:
             from . import colab_client
 
-            qualitative = any(
-                term in fold(question)
-                for term in [
-                    "tai sao",
-                    "vi sao",
-                    "nguyen nhan",
-                    "rui ro",
-                    "trien vong",
-                    "phan tich",
-                    "chinh sach",
-                    "ghi nhan",
-                    "khi nao",
-                    "dieu kien",
-                    "tom tat",
-                    "quy dinh",
-                ]
-            )
-            if not qualitative and document_id:
-                try:
-                    catalog = [
-                        {"phrase": p, "statement": s, "metric_code": c} for p, s, c in INTENTS
-                    ]
-                    parsed_intent = colab_client.parse_intent(self.settings, question, catalog)
-                    with self.lock:
-                        resolved = answer_from_intent_payload(self, document_id, parsed_intent)
-                    if resolved and resolved.mode in {"structured", "calculation"}:
-                        resolved.answer_status = "answered"
-                        resolved.reason_code = "colab_intent_deterministic_calc"
-                        resolved.steps = [
-                            "Phân tích ý định câu hỏi qua Colab GPU API (JSON có cấu trúc).",
-                            "Đối chiếu dữ kiện gốc và tính toán tất định bằng Decimal cục bộ.",
-                        ]
-                        return resolved
-                except colab_client.ColabGPUError as exc:
-                    warnings.append(f"Colab intent parser không khả dụng: {exc}")
+            folded_q = fold(question)
+            qualitative = any(term in folded_q for term in _QUALITATIVE_REASONING_TERMS)
+            extra_planned_lines: list[str] = []
+            precomputed_numbers: set[str] = set()
 
-                folded_q = fold(question)
-                if _looks_like_calculation_question(folded_q, question):
-                    q_tokens = {tok for tok in re.findall(r"\w+", folded_q) if len(tok) >= 2}
-                    with self.lock:
-                        all_doc_facts = self.graph.get_facts(document_id)
-                    scored_facts: list[tuple[int, int, FinancialFact]] = []
-                    for idx_f, fact in enumerate(all_doc_facts):
-                        f_tokens = set(re.findall(r"\w+", fold(fact.metric)))
-                        if fact.period_label:
-                            f_tokens.update(re.findall(r"\w+", fold(fact.period_label)))
-                        overlap = len(q_tokens & f_tokens)
-                        stmt_bonus = 1 if fact.statement in {"balance", "income", "cashflow"} else 0
-                        verified_bonus = 1 if fact.quality != "needs_review" else -5
-                        scored_facts.append((overlap * 3 + stmt_bonus + verified_bonus, -idx_f, fact))
-                    scored_facts.sort(key=lambda it: (-it[0], -it[1]))
-                    selected_facts = [it[2] for it in scored_facts[:25]]
+            if document_id:
+                with self.lock:
+                    all_doc_facts = self.graph.get_facts(document_id)
+
+                if not qualitative and all_doc_facts:
+                    try:
+                        catalog = [
+                            {"phrase": p, "statement": s, "metric_code": c} for p, s, c in INTENTS
+                        ]
+                        parsed_intent = colab_client.parse_intent(self.settings, question, catalog)
+                        with self.lock:
+                            resolved = answer_from_intent_payload(self, document_id, parsed_intent)
+                        if resolved and resolved.mode in {"structured", "calculation"}:
+                            resolved.answer_status = "answered"
+                            resolved.reason_code = "colab_intent_deterministic_calc"
+                            resolved.steps = [
+                                "Phân tích ý định câu hỏi qua Colab GPU API (JSON có cấu trúc).",
+                                "Đối chiếu dữ kiện gốc và tính toán tất định bằng Decimal cục bộ.",
+                            ]
+                            return resolved
+                    except colab_client.ColabGPUError as exc:
+                        warnings.append(f"Colab intent parser không khả dụng: {exc}")
+
+                if all_doc_facts and _looks_like_calculation_question(folded_q, question):
+                    selected_facts = self._select_planner_candidate_facts(
+                        all_doc_facts, folded_q, parsed_query
+                    )
                     var_to_fact_id: dict[str, str] = {}
                     facts_by_id: dict[str, FinancialFact] = {}
                     candidate_payload: list[dict[str, Any]] = []
@@ -945,12 +1848,13 @@ class FinancialRAGService:
                             plan = colab_client.plan_formula(
                                 self.settings, question, candidate_payload
                             )
-                            if plan.get("supported") and plan.get("expression"):
+                            formula_expr = plan.get("formula") or plan.get("expression")
+                            if plan.get("sufficient") and formula_expr:
                                 with self.lock:
                                     calc_res = evaluate_formula(
-                                        plan["expression"],
+                                        formula_expr,
                                         facts_by_id,
-                                        result_unit=plan.get("result_unit") or "%",
+                                        result_unit=plan.get("result_unit"),
                                         var_to_fact_id=var_to_fact_id,
                                     )
                                     used_facts = [
@@ -989,7 +1893,7 @@ class FinancialRAGService:
                                     warnings.append(
                                         "Công thức được lập kế hoạch có dữ kiện chưa khớp bằng chứng nguồn; chuyển sang đối chiếu bằng chứng."
                                     )
-                                else:
+                                elif not qualitative:
                                     dec_val = Decimal(calc_res["value"])
                                     label = (plan.get("label") or "Kết quả tính toán").strip()
                                     refs = " ".join(f"[{i}]" for i in range(1, len(used_facts) + 1))
@@ -999,7 +1903,7 @@ class FinancialRAGService:
                                             f"[{i}] {f.metric} — {f.period_label or '-'}: {number(f.value)} {f.unit or ''} (trang PDF {f.page})."
                                             for i, f in enumerate(used_facts, 1)
                                         )
-                                        + f"\nCông thức: {calc_res['formula']} = {dec_val.quantize(Decimal('0.01'))} {calc_res['unit']}"
+                                        + f"\nCông thức: {calc_res['formula']} = {safe_quantize_str(dec_val)} {calc_res['unit']}"
                                     )
                                     if any(
                                         f.quality != "verified" for f in used_facts
@@ -1015,23 +1919,94 @@ class FinancialRAGService:
                                         answer_status="answered",
                                         reason_code="colab_planned_decimal_formula",
                                         steps=[
-                                            f"Lập kế hoạch công thức bằng Colab QA LLM: {plan['expression']}.",
+                                            f"Lập kế hoạch công thức bằng Colab QA LLM: {formula_expr}.",
                                             f"Xác thực AST & tính toán bằng Decimal cục bộ: {calc_res['formula']}.",
                                             "Gắn trích dẫn [1]..[n] trực tiếp tới từng dữ kiện nguồn đã kiểm tra.",
                                         ],
                                     )
-                            elif plan.get("reason"):
-                                warnings.append(f"Colab formula planner: {plan['reason']}")
+                                else:
+                                    # Qualitative + calculation: inject Decimal formula result into Compute-then-Synthesize
+                                    dec_val = Decimal(calc_res["value"])
+                                    precomputed_numbers.add(str(dec_val))
+                                    precomputed_numbers.add(safe_quantize_str(dec_val))
+                                    sc = _unit_scale(calc_res["unit"])
+                                    if sc is not None:
+                                        precomputed_numbers.add(str(dec_val * sc))
+                                        precomputed_numbers.add(safe_quantize_str(dec_val * sc))
+                                    existing_cids = {ev.chunk_id for ev in evidence}
+                                    for cev in calc_evidence:
+                                        if cev.chunk_id not in existing_cids:
+                                            evidence = [*evidence, cev]
+                                            existing_cids.add(cev.chunk_id)
+                                    cid_map = {ev.chunk_id: i for i, ev in enumerate(evidence, 1)}
+                                    cites = " ".join(
+                                        f"[{cid_map[f.chunk_id]}]"
+                                        for f in used_facts
+                                        if f.chunk_id in cid_map
+                                    )
+                                    label = (
+                                        plan.get("label") or plan.get("explanation") or "Phép tính theo công thức"
+                                    ).strip()
+                                    extra_planned_lines.append(
+                                        f"- {label}: {decimal_vi(dec_val)} {calc_res['unit']} "
+                                        f"(Công thức: {calc_res['formula']}) {cites}".rstrip()
+                                    )
+                            elif not plan.get("sufficient"):
+                                missing_list = list(plan.get("missing_info") or [])
+                                expl = str(plan.get("explanation") or "").strip()
+                                folded_expl = fold(expl)
+                                if missing_list or any(
+                                    kw in folded_expl
+                                    for kw in (
+                                        "thieu",
+                                        "khong co",
+                                        "chua co",
+                                        "khong tim thay",
+                                        "missing",
+                                        "insufficient",
+                                    )
+                                ):
+                                    if not missing_list and expl:
+                                        missing_list = [expl]
+                                    return AskResponse(
+                                        answer=colab_client.format_insufficient_data_message(
+                                            missing_list, available_summary=avail_summary
+                                        ),
+                                        evidence=evidence,
+                                        mode="evidence",
+                                        warnings=warnings,
+                                        answer_status="insufficient_data",
+                                        reason_code="missing_formula_components",
+                                        steps=[
+                                            "Gửi toàn bộ danh mục chỉ tiêu chính của báo cáo tới Colab Formula Planner.",
+                                            "Phát hiện thiếu chỉ tiêu thành phần bắt buộc; dừng tính toán để không bịa số.",
+                                        ],
+                                    )
+                                if plan.get("reason"):
+                                    warnings.append(f"Colab formula planner: {plan['reason']}")
                         except (colab_client.ColabGPUError, ValueError) as exc:
                             warnings.append(
                                 f"Không thực thi được công thức từ Colab ({exc}); chuyển sang bằng chứng gốc."
                             )
+
+                if qualitative:
+                    evidence, comp_lines, comp_nums = self._prepare_compute_then_synthesize(
+                        document_id, question, parsed_query, evidence
+                    )
+                    extra_planned_lines.extend(comp_lines)
+                    precomputed_numbers.update(comp_nums)
 
             with self.lock:
                 chunk_has_rows = {
                     c.id: bool(c.financial_rows) for c in self.retriever.chunks
                 }
             formatted_blocks: list[str] = []
+            if extra_planned_lines:
+                dedup_lines = list(dict.fromkeys(extra_planned_lines))
+                formatted_blocks.append(
+                    "[DỮ LIỆU & KẾT QUẢ TÍNH TOÁN DECIMAL ĐÃ XÁC MINH CỤC BỘ]\n"
+                    + "\n".join(dedup_lines)
+                )
             max_total_chars = 12000
             per_chunk_budget = max(
                 450,
@@ -1043,19 +2018,131 @@ class FinancialRAGService:
                     and colab_client.is_explanatory_prose_evidence(item)
                 )
                 kind_tag = "[LOẠI: VĂN BẢN THUYẾT MINH]" if is_prose else "[LOẠI: BẢNG SỐ LIỆU]"
-                cap = min(1100 if is_prose else 700, per_chunk_budget if len(evidence) > 10 else (1100 if is_prose else 700))
+                cap = min(
+                    1100 if is_prose else 700,
+                    per_chunk_budget if len(evidence) > 10 else (1100 if is_prose else 700),
+                )
                 focused = _focus_evidence_text(question, item.text, max_chars=cap)
                 formatted_blocks.append(f"[{i}] Trang {item.page}: {kind_tag}\n{focused}")
             evidence_text = "\n\n".join(formatted_blocks)
             if len(evidence_text) > max_total_chars:
                 evidence_text = _truncate_clean_boundary(evidence_text, max_total_chars)
             try:
+                from pydantic import ValidationError
+
+                from .pot import (
+                    PotError,
+                    execute_pot_program,
+                    try_parse_pot_json,
+                    verify_pot_facts_against_evidence,
+                )
+
                 synth_answer, model_name, elapsed = colab_client.synthesize(
                     self.settings, question, evidence_text
                 )
-                validation_err = colab_client.validate_output(synth_answer, evidence, question)
+                synth_contract = colab_client.consume_last_synthesize_contract()
+                if synth_contract is None:
+                    inline_contract = colab_client._try_extract_json_contract(synth_answer)
+                    if inline_contract is not None:
+                        is_suff = bool(inline_contract.get("sufficient", True))
+                        m_info = [
+                            str(m).strip()
+                            for m in (inline_contract.get("missing_info") or [])
+                            if m is not None and str(m).strip()
+                        ]
+                        c_ans = str(inline_contract.get("answer") or "").strip()
+                        synth_contract = colab_client.SynthesizeContractResult(
+                            sufficient=is_suff,
+                            answer=c_ans
+                            or (
+                                colab_client.format_insufficient_data_message(
+                                    m_info, available_summary=avail_summary
+                                )
+                                if not is_suff
+                                else ""
+                            ),
+                            missing_info=m_info,
+                            citations=[],
+                            model=model_name,
+                            elapsed_seconds=elapsed,
+                        )
+                        if synth_contract.answer:
+                            synth_answer = synth_contract.answer
+
+                if synth_contract is not None and not synth_contract.sufficient:
+                    insuff_msg = colab_client.format_insufficient_data_message(
+                        synth_contract.missing_info,
+                        available_summary=avail_summary,
+                    )
+                    if (
+                        synth_contract.answer
+                        and "Không đủ dữ liệu trong báo cáo" not in synth_contract.answer
+                    ):
+                        insuff_msg = f"{synth_contract.answer.rstrip()}\n{insuff_msg}"
+                    return AskResponse(
+                        answer=insuff_msg,
+                        evidence=evidence,
+                        mode="evidence",
+                        warnings=warnings,
+                        llm_model=model_name,
+                        llm_elapsed_seconds=elapsed,
+                        answer_status="insufficient_data",
+                        reason_code="colab_insufficient_data",
+                        steps=[
+                            f"Truy xuất bằng chứng bằng TF-IDF + {lexical_label} + {graph_label}.",
+                            "Đối chiếu đủ dữ kiện qua Colab QA LLM (JSON contract): thiếu dữ kiện then chốt để kết luận.",
+                        ],
+                    )
+
+                pot_res = colab_client.consume_last_pot_result()
+                if pot_res is None:
+                    # Support direct PoT JSON strings if colab_client.synthesize was monkeypatched.
+                    try:
+                        inline_prog = try_parse_pot_json(synth_answer)
+                    except ValidationError as exc:
+                        raise colab_client.ColabGPUError(
+                            f"Phản hồi JSON Program-of-Thought sai cấu trúc ({exc}); đang trả bằng chứng gốc."
+                        ) from exc
+                    if inline_prog is not None:
+                        try:
+                            pot_res = execute_pot_program(
+                                inline_prog,
+                                evidence=evidence,
+                                question=question,
+                            )
+                            synth_answer = pot_res.answer
+                        except PotError as exc:
+                            raise colab_client.ColabGPUError(
+                                f"Phản hồi Program-of-Thought không vượt qua kiểm chứng/tính toán ({exc}); "
+                                "đang trả bằng chứng gốc."
+                            ) from exc
+                else:
+                    try:
+                        if pot_res.program.extracted_facts:
+                            verify_pot_facts_against_evidence(
+                                pot_res.program.extracted_facts,
+                                evidence,
+                                question=question,
+                            )
+                    except PotError as exc:
+                        raise colab_client.ColabGPUError(
+                            f"Phản hồi Program-of-Thought nêu biến không khớp bằng chứng ({exc}); "
+                            "đang trả bằng chứng gốc."
+                        ) from exc
+
+                merged_computed: set[str] = set(precomputed_numbers)
+                if pot_res is not None and pot_res.computed_numbers:
+                    merged_computed.update(pot_res.computed_numbers)
+                computed_nums = merged_computed or None
+                validation_err = colab_client.validate_output(
+                    synth_answer,
+                    evidence,
+                    question,
+                    computed_numbers=computed_nums,
+                )
                 if (
-                    validation_err
+                    pot_res is None
+                    and validation_err
                     and synth_answer.strip()
                     and (
                         "thiếu trích dẫn hợp lệ" in validation_err
@@ -1078,15 +2165,66 @@ class FinancialRAGService:
                     retry_answer, retry_model, retry_elapsed = colab_client.synthesize(
                         self.settings, repair_question, evidence_text
                     )
-                    retry_err = colab_client.validate_output(retry_answer, evidence, question)
+                    _ = colab_client.consume_last_synthesize_contract()
+                    retry_pot = colab_client.consume_last_pot_result()
+                    retry_merged = set(precomputed_numbers)
+                    if retry_pot is not None and retry_pot.computed_numbers:
+                        retry_merged.update(retry_pot.computed_numbers)
+                    retry_comp = retry_merged or None
+                    retry_err = colab_client.validate_output(
+                        retry_answer, evidence, question, computed_numbers=retry_comp
+                    )
                     if retry_err is None:
                         synth_answer = retry_answer
                         model_name = retry_model or model_name
                         elapsed = (elapsed or 0.0) + (retry_elapsed or 0.0)
+                        pot_res = retry_pot
                         validation_err = None
                     else:
                         validation_err = retry_err
                 if validation_err is None:
+                    if pot_res is not None and (
+                        pot_res.program.intent == "calculation"
+                        or pot_res.calculated_value is not None
+                    ):
+                        return AskResponse(
+                            answer=synth_answer,
+                            evidence=evidence,
+                            mode="calculation",
+                            warnings=warnings,
+                            llm_model=model_name,
+                            llm_elapsed_seconds=elapsed,
+                            answer_status="answered",
+                            reason_code="colab_pot_calculation",
+                            steps=[
+                                f"Truy xuất bằng chứng bằng TF-IDF + {lexical_label} + {graph_label}.",
+                                "Trích xuất biến & biểu thức JSON Program-of-Thought từ LLM (không tự tính nhẩm).",
+                                f"Xác thực AST & tính toán bằng Python Decimal: {pot_res.program.formula}.",
+                                "Tổng hợp kết quả kèm mã trích dẫn nguồn [1]..[n] và hậu kiểm validate_output.",
+                            ],
+                        )
+                    reason = (
+                        f"colab_pot_{pot_res.program.intent}"
+                        if pot_res is not None
+                        else (
+                            "colab_compute_then_synthesize"
+                            if extra_planned_lines
+                            else "colab_grounded_synthesis"
+                        )
+                    )
+                    synth_steps = [
+                        f"Truy xuất bằng chứng bằng TF-IDF + {lexical_label} + {graph_label}."
+                    ]
+                    if extra_planned_lines:
+                        synth_steps.append(
+                            "Tính trước các chỉ số tài chính bằng Decimal cục bộ và mở rộng 1-hop Thuyết minh (EXPLAINED_BY)."
+                        )
+                    synth_steps.extend(
+                        [
+                            "Tổng hợp trọng tâm qua Colab GPU API kèm trích dẫn [1]..[n].",
+                            "Kiểm tra hậu kiểm số liệu và trích dẫn cục bộ (validate_output).",
+                        ]
+                    )
                     return AskResponse(
                         answer=synth_answer,
                         evidence=evidence,
@@ -1095,12 +2233,8 @@ class FinancialRAGService:
                         llm_model=model_name,
                         llm_elapsed_seconds=elapsed,
                         answer_status="answered",
-                        reason_code="colab_grounded_synthesis",
-                        steps=[
-                            f"Truy xuất bằng chứng bằng TF-IDF + {lexical_label} + {graph_label}.",
-                            "Tổng hợp giải thích qua Colab GPU API kèm trích dẫn [1]..[n].",
-                            "Kiểm tra hậu kiểm số liệu và trích dẫn cục bộ (validate_output).",
-                        ],
+                        reason_code=reason,
+                        steps=synth_steps,
                     )
                 warnings.append(validation_err)
             except colab_client.ColabGPUError as exc:
@@ -1109,7 +2243,7 @@ class FinancialRAGService:
                     warnings.append(msg)
                 else:
                     warnings.append(f"Colab GPU không khả dụng ({msg}); trả về bằng chứng gốc.")
-        elif use_llm:
+        elif explicit_use_llm:
             warnings.append(
                 "Đã bỏ qua use_llm: chưa cấu hình COLAB_GPU_URL, hệ thống chỉ dùng quy tắc và bằng chứng cục bộ."
             )

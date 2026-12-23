@@ -1,7 +1,8 @@
 """Evidence-bound answering and explicit arithmetic for supported financial intents."""
 
+import math
 import re
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Any
 
 from .calculator import CURRENCY_SCALES, calculate, evaluate_formula
@@ -227,6 +228,7 @@ RETURN_RATIO_INTENTS = [
 
 def expand_query(question):
     result = fold(question)
+    result = re.sub(r"\b((?:19|20)\d{2})-(\d{1,2})-(\d{1,2})\b", r"\3/\2/\1", result)
     result = re.sub(r"\blai/lo\b", "lai lo", result)
     result = re.sub(r"\bban,\s*thanh ly\b", "ban thanh ly", result)
     result = re.sub(r"\bq([1-4])\b", r"quy \1", result)
@@ -235,15 +237,45 @@ def expand_query(question):
     return result
 
 
+def _ensure_finite_decimal(value) -> Decimal:
+    dec = Decimal(str(value))
+    if not dec.is_finite():
+        raise ValueError("Số liệu không hữu hạn; cần đối chiếu nguồn.")
+    return dec
+
+
+def safe_quantize_str(value, places: int = 2) -> str:
+    dec = _ensure_finite_decimal(value)
+    quantum = Decimal(10) ** (-places)
+    with localcontext() as ctx:
+        exp = dec.as_tuple().exponent
+        exp_abs = abs(int(exp)) if isinstance(exp, int) else 0
+        ctx.prec = max(50, len(dec.as_tuple().digits) + exp_abs + places + 8)
+        return str(dec.quantize(quantum))
+
+
 def number(value):
-    value = Decimal(str(value))
-    return decimal_vi(value, max(0, -value.normalize().as_tuple().exponent))
+    dec = _ensure_finite_decimal(value)
+    with localcontext() as ctx:
+        exp = dec.as_tuple().exponent
+        exp_abs = abs(int(exp)) if isinstance(exp, int) else 0
+        ctx.prec = max(50, len(dec.as_tuple().digits) + exp_abs + 8)
+        norm = dec.normalize()
+        norm_exp = norm.as_tuple().exponent
+        places = max(0, -int(norm_exp)) if isinstance(norm_exp, int) else 0
+    return decimal_vi(dec, places)
 
 
 def decimal_vi(value, places=2):
-    return (
-        f"{Decimal(str(value)):,.{places}f}".replace(",", "_").replace(".", ",").replace("_", ".")
-    )
+    dec = _ensure_finite_decimal(value)
+    quantized = safe_quantize_str(dec, places)
+    int_part, _, frac_part = quantized.partition(".")
+    sign = ""
+    if int_part.startswith("-"):
+        sign = "-"
+        int_part = int_part[1:]
+    grouped = f"{int(int_part):,}".replace(",", ".")
+    return f"{sign}{grouped},{frac_part}" if places > 0 else f"{sign}{grouped}"
 
 
 def clarification(message, reason):
@@ -269,6 +301,16 @@ _QUALITATIVE_TERMS = (
     "dieu kien",
     "tom tat",
     "quy dinh",
+    "danh gia",
+    "nhan xet",
+    "an toan khong",
+    "co an toan",
+    "co tot khong",
+    "co on khong",
+    "suc khoe tai chinh",
+    "xu huong",
+    "giai trinh",
+    "dien giai",
 )
 
 
@@ -281,6 +323,7 @@ def supported_wording(q, matches, ticker=None, ratio_phrases=()):
         remainder = re.sub(r"\b" + re.escape(phrase) + r"\b", " ", remainder)
     if ticker:
         remainder = re.sub(r"\b" + re.escape(fold(ticker)) + r"\b", " ", remainder)
+    remainder = re.sub(r"\b(?:19|20)\d{2}-\d{1,2}-\d{1,2}\b", " ", remainder)
     remainder = re.sub(r"\b\d{1,2}/\d{1,2}/20\d{2}\b", " ", remainder)
     remainder = re.sub(r"\bquy\s*(iv|iii|ii|i|[1-4])\b", " ", remainder)
     remainder = re.sub(r"\b20\d{2}\b", " ", remainder)
@@ -293,22 +336,47 @@ def supported_wording(q, matches, ticker=None, ratio_phrases=()):
     return set(re.findall(r"\w+", remainder)).issubset(allowed_words.split())
 
 
+_MANUAL_EDIT_NOTE_TOKENS = (
+    "thu cong",
+    "chinh sua",
+    "da duyet",
+    "da doi chieu",
+    "xac minh tay",
+    "manual",
+    "human",
+)
+
+
+def _has_manual_edit_provenance(fact) -> bool:
+    if fact.quality == "verified":
+        return True
+    if fact.quality == "needs_review":
+        return False
+    note_fold = fold(getattr(fact, "recognition_note", None) or "")
+    if not note_fold or "chua xac minh" in note_fold:
+        return False
+    return any(tok in note_fold for tok in _MANUAL_EDIT_NOTE_TOKENS)
+
+
 def matches_numeric_source(fact, chunk):
-    """Check that the selected value still agrees with the saved source literal."""
-    raw = re.sub(r"\s+", "", fact.raw_value)
+    """Check that the selected value still agrees with the saved source literal or valid manual edit."""
+    raw = re.sub(r"\s+", "", fact.raw_value or "")
     if not raw:
         return False
     try:
-        parsed = money(raw)
+        fact_dec = Decimal(str(fact.value))
+        if not fact_dec.is_finite():
+            return False
+        parsed = money(raw, unit=getattr(fact, "unit", None))
         if parsed is None:
             parsed = parse_vietnamese_number(raw)
         value = Decimal(str(parsed))
     except (ValueError, ArithmeticError):
         return False
-    if not value.is_finite() or value != Decimal(str(fact.value)):
+    if not value.is_finite() or value != fact_dec:
         return False
-    # Human-verified corrections may replace an erroneous OCR literal in chunk.text.
-    if fact.quality == "verified":
+    # Human-verified or explicitly manually edited corrections may replace an erroneous OCR literal.
+    if _has_manual_edit_provenance(fact):
         return True
     text = re.sub(r"\s+", "", chunk.text)
     return re.search(r"(?<![\d.,])" + re.escape(raw) + r"(?![\d.,])", text) is not None
@@ -606,7 +674,7 @@ def _resolve_return_ratio(service, document_id: str, q: str, return_spec: tuple[
     text = f"{display_label}: {decimal_vi(value)} %. Báo cáo {scope} {refs}.\n" + "\n".join(
         f"[{i}] {f.metric} — {f.period_label}: {number(f.value)} {f.unit} (trang PDF {f.page})."
         for i, f in enumerate(chosen, 1)
-    ) + f"\nCông thức: {result['formula']} = {value.quantize(Decimal('0.01'))} %"
+    ) + f"\nCông thức: {result['formula']} = {safe_quantize_str(value)} %"
     return AskResponse(
         answer=text,
         evidence=evidence,
@@ -727,7 +795,7 @@ def _resolve_single_factual(service, document_id, q, matches, ratio_spec, margin
         )
     if quarter:
         quarter_value = {"i": "1", "ii": "2", "iii": "3", "iv": "4"}.get(quarter[1], quarter[1])
-        if any(f.period_kind != "quarter" for f in facts):
+        if all(f.period_kind == "instant" for f in facts):
             return clarification(
                 "Chỉ tiêu là số dư tại ngày. Hãy ghi ngày cụ thể hoặc đầu năm/cuối kỳ.",
                 "instant_requires_date",
@@ -910,7 +978,7 @@ def _resolve_single_factual(service, document_id, q, matches, ratio_spec, margin
                 graph_facts=[fact],
                 document_id=document_id,
                 source_url=f"/documents/{document_id}/file#page={chunk.page}",
-                bbox=chunk.bbox,
+                bbox=fact.bbox or chunk.bbox,
                 extraction_method=chunk.extraction_method,
             )
         )
@@ -997,7 +1065,7 @@ def _resolve_single_factual(service, document_id, q, matches, ratio_spec, margin
             "\nCông thức: "
             + result["formula"]
             + " = "
-            + str(value.quantize(Decimal("0.01")))
+            + safe_quantize_str(value)
             + " "
             + result["unit"]
         )
@@ -1008,50 +1076,459 @@ def _resolve_single_factual(service, document_id, q, matches, ratio_spec, margin
         if f.unit in {"VND", "đồng"}
         else ""
     )
+    code_part = f" (mã {f.metric_code})" if f.metric_code else ""
+    ans_line = (
+        f"{f.metric}{code_part} — {f.period_label}, báo cáo {scope}: {number(f.value)} {f.unit}"
+        f"{converted} [1]. Trang PDF {f.page}."
+    )
+    # Include quick opening/prior comparison when comparative fact resides in the same table chunk.
+    same_chunk_older = sorted(
+        (
+            cand
+            for cand in all_facts
+            if cand.id != f.id
+            and (cand.statement, cand.metric_code) == (f.statement, f.metric_code)
+            and cand.scope == f.scope
+            and cand.chunk_id == f.chunk_id
+            and (cand.period_label or "") < (f.period_label or "")
+            and cand.quality != "needs_review"
+            and cand.unit == f.unit
+        ),
+        key=lambda item: item.period_label or "",
+        reverse=True,
+    )
+    if same_chunk_older:
+        from .metric_linking import _format_quick_comparison
+
+        comp_fact = same_chunk_older[0]
+        comp_chunk = evidence[0]
+        if matches_numeric_source(comp_fact, next(c for c in service.retriever.chunks if c.id == f.chunk_id)):
+            comp_txt = _format_quick_comparison(f, comp_fact, "[1]")
+            if comp_txt:
+                comp_chunk.graph_facts.append(comp_fact)
+                ans_line = f"{ans_line}\n{comp_txt}"
+
     return AskResponse(
-        answer=f"{f.metric} — {f.period_label}, báo cáo {scope}: {number(f.value)} {f.unit}"
-        f"{converted} [1]. Trang PDF {f.page}.",
+        answer=ans_line,
         evidence=evidence,
         mode="structured",
         warnings=warnings,
     )
 
 
+def _normalize_intent_period(raw_period: str) -> str:
+    text = str(raw_period).strip()
+    if m := re.fullmatch(r"((?:19|20)\d{2})-(\d{1,2})-(\d{1,2})", text):
+        return f"{int(m.group(3)):02d}/{int(m.group(2)):02d}/{m.group(1)}"
+    if m := re.fullmatch(r"((?:19|20)\d{2})-Q([1-4])", text, re.IGNORECASE):
+        return f"Q{m.group(2)}/{m.group(1)}"
+    return text
+
+
+def _resolve_ratio_intent_payload(
+    service,
+    document_id: str,
+    *,
+    statement: str,
+    metric_code: str,
+    denom_statement: str,
+    denom_code: str,
+    periods: list[str],
+    scope: str | None,
+    scope_text: str,
+    result_unit: str | None = None,
+) -> AskResponse | None:
+    report = service.graph.get_report(document_id) or {}
+    all_facts = service.graph.get_facts(document_id)
+    doc_std = report.get("accounting_standard")
+    if doc_std not in {"tt99", "tt200"}:
+        doc_std = infer_standard_from_facts(all_facts)
+
+    # Map to canonical TT99 codes first to check built-in ratio/return/margin intents.
+    tt99_num = (
+        resolve_code_for_standard(statement, metric_code, "tt99", source_standard="tt200")
+        if doc_std == "tt200"
+        else (statement, metric_code)
+    ) or (statement, metric_code)
+    tt99_den = (
+        resolve_code_for_standard(denom_statement, denom_code, "tt99", source_standard="tt200")
+        if doc_std == "tt200"
+        else (denom_statement, denom_code)
+    ) or (denom_statement, denom_code)
+
+    period_part = _normalize_intent_period(periods[0]) if periods else ""
+    if tt99_num == ("income", "60") and tt99_den[0] == "balance":
+        if tt99_den[1] in {"280", "270", "440"}:
+            return _resolve_return_ratio(
+                service,
+                f"roa {period_part} {scope_text}".strip(),
+                document_id,
+                denom_key="total_assets",
+                display_label="ROA (LNST / Tổng tài sản bình quân)",
+            )
+        if tt99_den[1] == "400":
+            return _resolve_return_ratio(
+                service,
+                f"roe {period_part} {scope_text}".strip(),
+                document_id,
+                denom_key="equity",
+                display_label="ROE (LNST / Vốn chủ sở hữu bình quân)",
+            )
+
+    ratio_label: str | None = None
+    default_unit = "%"
+    if tt99_num[0] == "income" and tt99_den == ("income", "10"):
+        if tt99_num[1] == "20":
+            ratio_label = "Biên lợi nhuận gộp"
+        elif tt99_num[1] == "60":
+            ratio_label = "Biên lợi nhuận sau thuế"
+    elif tt99_num[0] == tt99_den[0]:
+        for _r_phrase, r_stmt, r_num, r_den, r_label in RATIO_INTENTS:
+            if (r_stmt, r_num, r_den) == (tt99_num[0], tt99_num[1], tt99_den[1]):
+                ratio_label = r_label
+                if "thanh toán" in r_label.lower():
+                    default_unit = "lần"
+                break
+
+    # Generic deterministic two-fact ratio fallback for any valid coded pair in the report.
+    eff_num = (
+        resolve_code_for_standard(statement, metric_code, doc_std, source_standard=doc_std)
+        if doc_std in {"tt99", "tt200"}
+        else (statement, metric_code)
+    ) or (statement, metric_code)
+    eff_den = (
+        resolve_code_for_standard(denom_statement, denom_code, doc_std, source_standard=doc_std)
+        if doc_std in {"tt99", "tt200"}
+        else (denom_statement, denom_code)
+    ) or (denom_statement, denom_code)
+
+    num_pool = [f for f in all_facts if (f.statement, f.metric_code) == eff_num]
+    den_pool = [f for f in all_facts if (f.statement, f.metric_code) == eff_den]
+    if scope in {"separate", "consolidated"}:
+        num_pool = [f for f in num_pool if f.scope == scope]
+        den_pool = [f for f in den_pool if f.scope == scope]
+    if periods:
+        num_pool = [f for f in num_pool if _fact_matches_intent_period(f, periods[0])]
+    if not num_pool or not den_pool:
+        return None
+    num_pool.sort(key=lambda f: f.period_label or "", reverse=True)
+    target_period = num_pool[0].period_label
+    same_num = [f for f in num_pool if f.period_label == target_period]
+    same_den = [f for f in den_pool if f.period_label == target_period]
+    if len(same_num) != 1 or len(same_den) != 1:
+        return None
+    chosen = [same_num[0], same_den[0]]
+    if any(
+        f.quality == "needs_review"
+        or not f.unit
+        or f.scope not in {"separate", "consolidated"}
+        or not Decimal(str(f.value)).is_finite()
+        for f in chosen
+    ):
+        return None
+    chunk_map = {c.id: c for c in service.retriever.chunks}
+    evidence: list[Evidence] = []
+    for fact in chosen:
+        chunk = chunk_map.get(fact.chunk_id)
+        if (
+            chunk is None
+            or chunk.document_id != document_id
+            or chunk.page != fact.page
+            or chunk.source != fact.source
+            or not matches_numeric_source(fact, chunk)
+        ):
+            return None
+        evidence.append(
+            Evidence(
+                chunk_id=chunk.id,
+                source=chunk.source,
+                page=chunk.page,
+                text=chunk.text,
+                score=1.0,
+                graph_facts=[fact],
+                document_id=document_id,
+                source_url=f"/documents/{document_id}/file#page={chunk.page}",
+                bbox=fact.bbox or chunk.bbox,
+                extraction_method=chunk.extraction_method,
+            )
+        )
+    req_unit = str(result_unit or default_unit).strip()
+    is_times = fold(req_unit) in {"lan", "x", "times"}
+    target_unit = "lần" if is_times else "%"
+    expr = "f0 / f1" if is_times else "f0 / f1 * 100"
+    try:
+        calc = evaluate_formula(
+            expr,
+            {"f0": chosen[0], "f1": chosen[1]},
+            result_unit=target_unit,
+        )
+    except ValueError:
+        return None
+    val = Decimal(calc["value"])
+    scope_vi = "riêng" if chosen[0].scope == "separate" else chosen[0].scope
+    title = ratio_label or f"Tỷ số {chosen[0].metric} / {chosen[1].metric}"
+    ans_text = (
+        f"{title}: {decimal_vi(val)} {target_unit}. "
+        f"Báo cáo {scope_vi} [1] [2].\n"
+        + "\n".join(
+            f"[{i}] {f.metric} — {f.period_label}: {number(f.value)} {f.unit} (trang PDF {f.page})."
+            for i, f in enumerate(chosen, 1)
+        )
+        + f"\nCông thức: {calc['formula']} = {safe_quantize_str(val)} {target_unit}"
+    )
+    return AskResponse(
+        answer=ans_text,
+        evidence=evidence,
+        mode="calculation",
+        warnings=["Kiểm tra khớp công thức không thay thế xác minh trang gốc."],
+    )
+
+
+def _canonicalize_intent_period(raw_period: str) -> tuple[str, tuple[str, ...]]:
+    """Map an intent period string (ISO date, DD/MM/YYYY, Qn/YYYY, 6TYYYY, YYYY) to canonical labels."""
+    text = str(raw_period).strip()
+    if m := re.fullmatch(r"((?:19|20)\d{2})-(\d{1,2})-(\d{1,2})", text):
+        iso = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+        return iso, (iso,)
+    if m := re.fullmatch(r"(\d{1,2})/(\d{1,2})/((?:19|20)\d{2})", text):
+        iso = f"{int(m.group(3)):04d}-{int(m.group(2)):02d}-{int(m.group(1)):02d}"
+        return iso, (iso,)
+    if m := re.fullmatch(r"((?:19|20)\d{2})-Q([1-4])", text, re.IGNORECASE):
+        y, qn = int(m.group(1)), int(m.group(2))
+        q_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[qn]
+        return f"{y}-Q{qn}", (f"{y}-Q{qn}", f"{y}-{q_end}")
+    if m := re.fullmatch(r"Q([1-4])\s*[/\-]?\s*((?:19|20)\d{2})", text, re.IGNORECASE):
+        qn, y = int(m.group(1)), int(m.group(2))
+        q_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[qn]
+        return f"{y}-Q{qn}", (f"{y}-Q{qn}", f"{y}-{q_end}")
+    if m := re.fullmatch(r"(?:6T|H1)\s*[/\-]?\s*((?:19|20)\d{2})|((?:19|20)\d{2})-(?:6T|H1)", text, re.IGNORECASE):
+        y = int(m.group(1) or m.group(2))
+        return f"{y}-H1", (f"{y}-H1", f"{y}-Q2", f"{y}-06-30")
+    if m := re.fullmatch(r"(?:9T|9M)\s*[/\-]?\s*((?:19|20)\d{2})|((?:19|20)\d{2})-(?:9T|9M)", text, re.IGNORECASE):
+        y = int(m.group(1) or m.group(2))
+        return f"{y}-9M", (f"{y}-9M", f"{y}-Q3", f"{y}-09-30")
+    if re.fullmatch(r"(?:19|20)\d{2}", text):
+        return text, (text, f"{text}-12-31")
+    return text, (text,)
+
+
+def _fact_matches_intent_period(fact, raw_period: str) -> bool:
+    canon, candidates = _canonicalize_intent_period(raw_period)
+    if (fact.period_label or "") in candidates:
+        return True
+    if canon.isdigit() and str(fact.period) == canon and not (fact.period_label or "").endswith("-01-01"):
+        return fact.period_kind in {"year", "instant"}
+    return False
+
+
 def answer_from_intent_payload(service, document_id: str, payload: dict) -> AskResponse | None:
-    """Resolve a Colab-parsed structured intent dict deterministically using local facts."""
+    """Resolve a Colab-parsed structured intent dict directly on FinancialFacts & calculator.py (no synthetic_q)."""
     statement = payload.get("statement")
     metric_code = payload.get("metric_code")
     operation = payload.get("operation", "lookup")
     if not statement or not metric_code:
         return None
-    label_map = {(stmt, code): phrase for phrase, stmt, code in INTENTS}
-    phrase = label_map.get((statement, str(metric_code)))
-    if not phrase:
-        report = service.graph.get_report(document_id) or {}
-        doc_std = report.get("accounting_standard")
-        if doc_std not in {"tt99", "tt200"}:
-            doc_std = infer_standard_from_facts(service.graph.get_facts(document_id))
-        if doc_std == "tt200":
-            mapped = resolve_code_for_standard(
-                statement, str(metric_code), "tt99", source_standard="tt200"
-            )
-            if mapped:
-                phrase = label_map.get(mapped)
-    if not phrase:
-        return None
-    periods = [str(p) for p in payload.get("periods", []) if p]
+    raw_periods = [str(p).strip() for p in (payload.get("periods") or []) if p and str(p).strip()]
     scope = payload.get("scope")
     scope_text = "rieng" if scope == "separate" else ("hop nhat" if scope == "consolidated" else "")
-    op_text = "tang bao nhieu phan tram so voi" if operation == "growth" else (
-        "chenh lech so voi" if operation == "difference" else "la bao nhieu"
-    )
-    if operation in {"growth", "difference"} and len(periods) == 2:
-        synthetic_q = f"{phrase} {periods[0]} {op_text} {periods[1]} {scope_text}".strip()
-    elif periods:
-        synthetic_q = f"{phrase} {periods[0]} {scope_text}".strip()
+
+    if operation == "ratio":
+        denom_code = (
+            payload.get("denominator_metric_code")
+            or payload.get("right_metric_code")
+            or ("10" if statement == "income" and str(metric_code) in {"20", "30", "60"} else None)
+        )
+        denom_stmt = (
+            payload.get("denominator_statement")
+            or payload.get("right_statement")
+            or statement
+        )
+        if not denom_code:
+            return None
+        return _resolve_ratio_intent_payload(
+            service,
+            document_id,
+            statement=str(statement),
+            metric_code=str(metric_code),
+            denom_statement=str(denom_stmt),
+            denom_code=str(denom_code),
+            periods=raw_periods,
+            scope=scope,
+            scope_text=scope_text,
+            result_unit=payload.get("result_unit") or payload.get("unit"),
+        )
+
+    if operation not in {"lookup", "growth", "difference"}:
+        return None
+
+    all_facts = service.graph.get_facts(document_id)
+    if not all_facts:
+        return None
+    report = service.graph.get_report(document_id) or {}
+    doc_std = report.get("accounting_standard")
+    if doc_std not in {"tt99", "tt200"}:
+        doc_std = infer_standard_from_facts(all_facts)
+
+    stmt_str, code_str = str(statement), str(metric_code)
+    target_pair = (
+        resolve_code_for_standard(stmt_str, code_str, doc_std, source_standard="tt99")
+        if doc_std in {"tt99", "tt200"}
+        else (stmt_str, code_str)
+    ) or (stmt_str, code_str)
+
+    pool = [f for f in all_facts if (f.statement, str(f.metric_code)) == target_pair]
+    if not pool and (stmt_str, code_str) != target_pair:
+        pool = [f for f in all_facts if (f.statement, str(f.metric_code)) == (stmt_str, code_str)]
+    if not pool and stmt_str == "balance" and code_str in {"280", "270"}:
+        pool = _select_total_assets_facts(all_facts, doc_std)
+    if not pool:
+        return None
+
+    available_scopes = {f.scope for f in pool if f.scope in {"separate", "consolidated"}}
+    if scope in {"separate", "consolidated"}:
+        pool = [f for f in pool if f.scope == scope]
+    elif "consolidated" in available_scopes:
+        pool = [f for f in pool if f.scope == "consolidated"]
+    if not pool:
+        return None
+
+    if any(
+        not f.unit
+        or not f.period_label
+        or f.period is None
+        or f.period_kind not in {"instant", "quarter", "half_year", "nine_months", "year"}
+        or f.scope not in {"separate", "consolidated"}
+        or f.quality == "needs_review"
+        or not Decimal(str(f.value)).is_finite()
+        for f in pool
+    ):
+        # Filter out invalid facts if valid ones exist for requested period; else stop
+        pool = [
+            f
+            for f in pool
+            if f.unit
+            and f.period_label
+            and f.period is not None
+            and f.period_kind in {"instant", "quarter", "half_year", "nine_months", "year"}
+            and f.scope in {"separate", "consolidated"}
+            and f.quality != "needs_review"
+            and Decimal(str(f.value)).is_finite()
+        ]
+        if not pool:
+            return None
+
+    pool.sort(key=lambda f: f.period_label or "", reverse=True)
+    chunk_map = {c.id: c for c in service.retriever.chunks}
+
+    def _build_verified_ev(fact_obj) -> Evidence | None:
+        ch = chunk_map.get(fact_obj.chunk_id)
+        if (
+            ch is None
+            or ch.document_id != document_id
+            or ch.page != fact_obj.page
+            or ch.source != fact_obj.source
+            or not matches_numeric_source(fact_obj, ch)
+        ):
+            return None
+        return Evidence(
+            chunk_id=ch.id,
+            source=ch.source,
+            page=ch.page,
+            text=ch.text,
+            score=1.0,
+            graph_facts=[fact_obj],
+            document_id=document_id,
+            source_url=f"/documents/{document_id}/file#page={ch.page}",
+            bbox=fact_obj.bbox or ch.bbox,
+            extraction_method=fact_obj.extraction_method or ch.extraction_method,
+        )
+
+    if operation == "lookup":
+        matched = (
+            [f for f in pool if _fact_matches_intent_period(f, raw_periods[0])]
+            if raw_periods
+            else pool[:1]
+        )
+        if not matched:
+            return None
+        top_lbl = matched[0].period_label
+        same_lbl = [f for f in matched if f.period_label == top_lbl]
+        if len({round(float(f.value), 4) for f in same_lbl}) > 1:
+            return None
+        f = same_lbl[0]
+        ev = _build_verified_ev(f)
+        if ev is None:
+            return None
+        scope_vi = "riêng" if f.scope == "separate" else f.scope
+        converted = (
+            f" (≈ {decimal_vi(Decimal(str(f.value)) / Decimal(10**9), 3)} tỷ đồng)"
+            if f.unit in {"VND", "đồng"}
+            else ""
+        )
+        warnings = ["Kiểm tra khớp công thức không thay thế xác minh trang gốc."]
+        if not raw_periods:
+            warnings.append("Chưa chỉ định kỳ cụ thể: dùng kỳ mới nhất phù hợp trong báo cáo.")
+        return AskResponse(
+            answer=(
+                f"{f.metric} — {f.period_label}, báo cáo {scope_vi}: "
+                f"{number(f.value)} {f.unit}{converted} [1]. Trang PDF {f.page}."
+            ),
+            evidence=[ev],
+            mode="structured",
+            warnings=warnings,
+        )
+
+    # operation in {"growth", "difference"}
+    if len(raw_periods) >= 2:
+        p1 = [f for f in pool if _fact_matches_intent_period(f, raw_periods[0])]
+        p2 = [f for f in pool if _fact_matches_intent_period(f, raw_periods[1])]
+        if not p1 or not p2:
+            return None
+        pair = sorted([p1[0], p2[0]], key=lambda f: f.period_label or "", reverse=True)
+    elif len(raw_periods) == 1:
+        p1 = [f for f in pool if _fact_matches_intent_period(f, raw_periods[0])]
+        if not p1:
+            return None
+        newer = p1[0]
+        older_cands = [
+            f
+            for f in pool
+            if (f.period_label or "") < (newer.period_label or "")
+            and f.period_kind == newer.period_kind
+        ]
+        if not older_cands:
+            return None
+        pair = [newer, older_cands[0]]
     else:
-        synthetic_q = f"{phrase} {scope_text}".strip()
-    return factual_answer(service, synthetic_q, document_id)
+        if len(pool) < 2:
+            return None
+        pair = [pool[0], pool[1]]
+
+    left_f, right_f = pair[0], pair[1]
+    ev_left = _build_verified_ev(left_f)
+    ev_right = _build_verified_ev(right_f)
+    if ev_left is None or ev_right is None:
+        return None
+    try:
+        calc = calculate(operation, left_f, right_f)
+    except ValueError:
+        return None
+    val = Decimal(calc["value"])
+    scope_vi = "riêng" if left_f.scope == "separate" else left_f.scope
+    label_prefix = "Chênh lệch" if operation == "difference" else "Thay đổi"
+    text = (
+        f"{label_prefix} {left_f.metric.lower()}: {decimal_vi(val)} {calc['unit']}. "
+        f"Báo cáo {scope_vi} [1] [2].\n"
+        f"[1] {left_f.metric} — {left_f.period_label}: {number(left_f.value)} {left_f.unit} (trang PDF {left_f.page}).\n"
+        f"[2] {right_f.metric} — {right_f.period_label}: {number(right_f.value)} {right_f.unit} (trang PDF {right_f.page}).\n"
+        f"Công thức: {calc['formula']} = {safe_quantize_str(val)} {calc['unit']}"
+    )
+    return AskResponse(
+        answer=text,
+        evidence=[ev_left, ev_right],
+        mode="calculation",
+        warnings=["Kiểm tra khớp công thức không thay thế xác minh trang gốc."],
+    )
 
 
 _TABLE_CHART_STOPWORDS = frozenset(
@@ -1094,7 +1571,7 @@ def structured_table_or_chart_answer(
     """Direct lookup over unverified/ocr_unverified table & chart facts when unique."""
     if not document_id:
         return None
-    q = fold(question)
+    q = re.sub(r"\b((?:19|20)\d{2})-(\d{1,2})-(\d{1,2})\b", r"\3/\2/\1", fold(question))
     if any(term in q for term in _QUALITATIVE_TERMS):
         return None
     if any(
@@ -1239,6 +1716,14 @@ def structured_table_or_chart_answer(
             evidence=[],
             mode="evidence",
             reason_code="invalid_provenance",
+        )
+    if not math.isfinite(chosen_fact.value) or not Decimal(str(chosen_fact.value)).is_finite():
+        return AskResponse(
+            answer="Số liệu không hữu hạn; cần đối chiếu trang gốc.",
+            evidence=[],
+            mode="evidence",
+            answer_status="insufficient_evidence",
+            reason_code="incomplete_metadata",
         )
 
     evidence = [

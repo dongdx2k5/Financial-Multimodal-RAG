@@ -4,7 +4,6 @@ No issuer-specific values. Every accepted value retains its row and PDF coordina
 """
 
 import re
-import unicodedata
 from calendar import monthrange
 from collections.abc import Sequence
 from datetime import date
@@ -12,15 +11,7 @@ from typing import Any, Literal
 
 from .ingestion import _stable_id
 from .models import Chunk, Document, PageContent
-
-
-def fold(text: str) -> str:
-    return "".join(
-        c
-        for c in unicodedata.normalize("NFD", text.lower().replace("đ", "d"))
-        if unicodedata.category(c) != "Mn"
-    )
-
+from .text_utils import fold, parse_localized_number
 
 METRICS_TT99 = {
     "income": {
@@ -288,16 +279,61 @@ def spatial_lines(words):
     return [(y, sorted(line, key=lambda w: w[0])) for y, line in groups]
 
 
-def money(raw: str):
-    value = raw.replace(" ", "").replace("\u00a0", "")
-    if value in {"-", "—", "–"}:
-        return None  # A dash is not automatically equated with zero.
-    # VND statement columns are integers with groups of exactly 3 digits.
-    digits = r"(?:\d{1,3}(?:[.,]\d{3})+|\d+)"
-    if not re.fullmatch(rf"(?:-?{digits}|\({digits}\))", value):
+_BASE_INTEGER_UNITS = {"vnd", "dong"}
+_INT_DIGITS_RE = re.compile(r"^(?:\d{1,3}(?:[.,]\d{3})+|\d+)$")
+
+
+def _unit_allows_decimal(unit: str | None, allow_decimal: bool | None) -> bool | None:
+    if allow_decimal is not None:
+        return allow_decimal
+    if not unit:
         return None
-    number = int(value.strip("()").replace(".", "").replace(",", ""))
-    return -number if value.startswith("(") else number
+    norm_unit = " ".join(fold(unit).split())
+    return norm_unit not in _BASE_INTEGER_UNITS
+
+
+def money(
+    raw: str,
+    *,
+    unit: str | None = None,
+    allow_decimal: bool | None = None,
+) -> int | float | None:
+    value = (raw or "").replace(" ", "").replace("\u00a0", "")
+    if not value or value in {"-", "—", "–"}:
+        return None  # A dash is not automatically equated with zero.
+    if value.startswith("(") and value.endswith(")"):
+        unsigned = value[1:-1]
+        if not unsigned or unsigned[0] in "+-":
+            return None
+        negative = True
+    elif "(" in value or ")" in value:
+        return None
+    elif value.startswith("-"):
+        unsigned = value[1:]
+        if not unsigned or not unsigned[0].isdigit():
+            return None
+        negative = True
+    else:
+        unsigned = value
+        negative = False
+
+    if _INT_DIGITS_RE.fullmatch(unsigned):
+        integer = int(unsigned.replace(".", "").replace(",", ""))
+        return -integer if negative else integer
+
+    decimal_mode = _unit_allows_decimal(unit, allow_decimal)
+    if decimal_mode is False:
+        return None
+    # Without an explicit scaled unit (e.g., 'triệu đồng' / 'tỷ đồng'), a bare '1.23'
+    # with only a single dot and 1-2 digits is treated as a truncated VND thousands group.
+    if decimal_mode is None and "." in unsigned and "," not in unsigned:
+        return None
+
+    try:
+        parsed = parse_localized_number(value)
+    except ValueError:
+        return None
+    return int(parsed) if parsed.is_integer() else parsed
 
 
 def _period_span(header_text: str) -> str | None:
@@ -1209,7 +1245,7 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                 col_words = []
             tokens = [w[4] for w in col_words]
             raw = "".join(tokens)
-            value = money(raw)
+            value = money(raw, unit=statement_unit)
             recognition_note = code_note
             if value is None and page.secondary_words:
                 alternative = "".join(
@@ -1218,11 +1254,12 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                     if abs((w[1] + w[3]) / 2 - y) <= 4
                     and col_lo <= (w[0] + w[2]) / 2 <= col_hi
                 )
-                if money(alternative) is not None:
+                alt_val = money(alternative, unit=statement_unit)
+                if alt_val is not None:
                     recognition_note = (code_note or "") + (
                         f" OCR bổ sung: {raw} → {alternative}; chưa xác minh thủ công."
                     )
-                    raw, value = alternative, money(alternative)
+                    raw, value = alternative, alt_val
                     warnings.append(f"Trang {page.page}, mã {code}, cột {dt}: {recognition_note}")
             if value is None:
                 warnings.append(

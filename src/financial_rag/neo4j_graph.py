@@ -416,6 +416,65 @@ class Neo4jKnowledgeGraph:
 
         return self._run_read(_tx)
 
+    def list_distinct_metrics(
+        self,
+        document_id: str | None = None,
+        *,
+        ticker: str | None = None,
+    ) -> list[dict[str, Any]]:
+        def _tx(tx) -> list[dict[str, Any]]:
+            rows = tx.run(
+                """
+                MATCH (f:Fact)
+                WHERE ($doc_id IS NULL OR f.document_id = $doc_id)
+                  AND ($ticker IS NULL OR toUpper(coalesce(f.ticker, '')) = toUpper($ticker))
+                RETURN DISTINCT
+                    f.statement AS statement,
+                    f.metric_code AS metric_code,
+                    f.metric AS metric,
+                    coalesce(f.accounting_standard, 'unknown') AS accounting_standard,
+                    coalesce(f.scope, 'unknown') AS scope
+                """,
+                doc_id=document_id,
+                ticker=ticker,
+            ).data()
+            return [dict(row) for row in rows]
+
+        return self._run_read(_tx)
+
+    def query_structured_facts(
+        self,
+        document_id: str | None = None,
+        *,
+        ticker: str | None = None,
+        statement: str | None = None,
+        metric_code: str | None = None,
+        scope: str | None = None,
+    ) -> list[FinancialFact]:
+        eff_scope = scope if scope in {"consolidated", "separate"} else None
+
+        def _tx(tx) -> list[dict[str, Any]]:
+            rows = tx.run(
+                """
+                MATCH (f:Fact)
+                WHERE ($doc_id IS NULL OR f.document_id = $doc_id)
+                  AND ($ticker IS NULL OR toUpper(coalesce(f.ticker, '')) = toUpper($ticker))
+                  AND ($statement IS NULL OR f.statement = $statement)
+                  AND ($metric_code IS NULL OR f.metric_code = $metric_code)
+                  AND ($scope IS NULL OR f.scope = $scope)
+                RETURN properties(f) AS props
+                ORDER BY coalesce(f.period_label, '') DESC, coalesce(f.confidence, 0.0) DESC
+                """,
+                doc_id=document_id,
+                ticker=ticker,
+                statement=statement,
+                metric_code=str(metric_code) if metric_code is not None else None,
+                scope=eff_scope,
+            ).data()
+            return [dict(row["props"]) for row in rows]
+
+        return [_node_to_fact(p) for p in self._run_read(_tx)]
+
     def update_fact(
         self,
         fact_id: str,

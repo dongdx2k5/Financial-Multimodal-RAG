@@ -1,8 +1,8 @@
 import hashlib
 import re
-import unicodedata
 
 from .models import Chunk, FinancialFact
+from .text_utils import fold, parse_localized_number
 
 _NOISE_METRIC_PHRASES = (
     "digitally signed",
@@ -24,14 +24,14 @@ def is_noise_metric(metric: str) -> bool:
     cleaned = re.sub(r"\s+", " ", metric or "").strip()
     if not cleaned or len(cleaned) > 120 or not any(ch.isalpha() for ch in cleaned):
         return True
-    folded = "".join(
-        c
-        for c in unicodedata.normalize("NFD", cleaned.lower().replace("đ", "d"))
-        if unicodedata.category(c) != "Mn"
-    )
+    folded = fold(cleaned)
     return any(phrase in folded for phrase in _NOISE_METRIC_PHRASES)
 
-NUMBER = r"[-+]?(?:\d{1,3}(?:[.\s]\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)"
+NUMBER = (
+    r"[-+]?(?:\d{1,3}(?:[.\s]\d{3})+(?:,\d+)?|"
+    r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|"
+    r"\d+(?:[.,]\d+)?)"
+)
 FACT_PATTERN = re.compile(
     rf"(?P<metric>[A-Za-zÀ-ỹĐđ][A-Za-zÀ-ỹĐđ\s,/()%-]{{3,80}}?)"
     rf"(?:\s+năm\s+(?P<fact_year>20\d{{2}}|19\d{{2}}))?\s*(?:là|đạt|:)\s*"
@@ -42,14 +42,7 @@ YEAR_PATTERN = re.compile(r"\b(20\d{2}|19\d{2})\b")
 
 
 def parse_vietnamese_number(raw: str) -> float:
-    value = raw.replace(" ", "")
-    if "." in value and "," in value:
-        value = value.replace(".", "").replace(",", ".")
-    elif value.count(".") > 1 or ("." in value and len(value.rsplit(".", 1)[1]) == 3):
-        value = value.replace(".", "")
-    else:
-        value = value.replace(",", ".")
-    return float(value)
+    return parse_localized_number(raw)
 
 
 def normalize_metric(raw: str) -> str:
