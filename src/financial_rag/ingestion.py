@@ -162,7 +162,7 @@ class DocumentLoader:
             return [str(p), stat.st_size, stat.st_mtime_ns]
 
         config = [
-            "v8-tiled-ocr-detect",
+            "v9-upright-ocr-adaptive-scale",
             self.ocr_enabled,
             self.ocr_language,
             self.ocr_backend,
@@ -193,14 +193,90 @@ class DocumentLoader:
         ]
         return hashlib.sha256(json.dumps(config).encode()).hexdigest()[:20]
 
+    @staticmethod
+    def _upright_text_from_words(page, words: list[list[Any]]) -> str:
+        """Assemble reading-order text using upright display coordinates on rotated pages."""
+        if not words:
+            return ""
+        rot_mat = page.rotation_matrix
+        projected: list[tuple[float, float, float, str]] = []
+        for w in words:
+            if len(w) < 5:
+                continue
+            token = str(w[4]).strip()
+            if not token:
+                continue
+            rect = pymupdf.Rect(float(w[0]), float(w[1]), float(w[2]), float(w[3])) * rot_mat
+            projected.append(((rect.y0 + rect.y1) / 2.0, rect.x0, max(rect.height, 4.0), token))
+        if not projected:
+            return ""
+        projected.sort(key=lambda item: (item[0], item[1]))
+        lines: list[list[tuple[float, str]]] = []
+        line_ys: list[float] = []
+        line_tols: list[float] = []
+        for cy, x0, h, token in projected:
+            if lines and abs(cy - line_ys[-1]) <= max(4.0, min(line_tols[-1], h) * 0.55):
+                lines[-1].append((x0, token))
+                n = len(lines[-1])
+                line_ys[-1] = (line_ys[-1] * (n - 1) + cy) / n
+            else:
+                lines.append([(x0, token)])
+                line_ys.append(cy)
+                line_tols.append(h)
+        return "\n".join(
+            " ".join(tok for _, tok in sorted(line, key=lambda item: item[0])) for line in lines
+        )
+
+    def _ocr_page_via_tesseract(self, page, tessdata: str | None) -> tuple[str, list[list[Any]]]:
+        from .ocr_backends import compute_adaptive_render_scale, pixel_box_to_pdf
+
+        rotation = int(page.rotation) % 360
+        scale = compute_adaptive_render_scale(
+            page.rect.width, page.rect.height, dpi=300, max_side=3600
+        )
+        effective_dpi = max(72, min(300, round(scale * 72.0)))
+        if rotation == 0:
+            tp = page.get_textpage_ocr(
+                language=self.ocr_language, dpi=effective_dpi, full=True, tessdata=tessdata
+            )
+            return (
+                page.get_text("text", textpage=tp, sort=True),
+                page.get_text("words", textpage=tp),
+            )
+
+        # MuPDF's get_textpage_ocr clips rotated (90/270) pages against page.rect.width
+        # along the unrotated axis, truncating ~30% of the page. Render upright pixmap first,
+        # run pdfocr_tobytes, and back-project word boxes via pixel_box_to_pdf.
+        pix = page.get_pixmap(
+            matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False
+        )
+        rendered_size = (int(pix.width), int(pix.height))
+        origin = (int(pix.x), int(pix.y))
+        ocr_pdf_bytes = pix.pdfocr_tobytes(language=self.ocr_language, tessdata=tessdata)
+        mapped_words: list[list[Any]] = []
+        with pymupdf.open(stream=ocr_pdf_bytes, filetype="pdf") as ocr_doc:
+            ocr_page = ocr_doc[0]
+            sx = float(pix.width) / max(float(ocr_page.rect.width), 1.0)
+            sy = float(pix.height) / max(float(ocr_page.rect.height), 1.0)
+            text = ocr_page.get_text("text", sort=True)
+            for w in ocr_page.get_text("words"):
+                px_box = [float(w[0]) * sx, float(w[1]) * sy, float(w[2]) * sx, float(w[3]) * sy]
+                try:
+                    pdf_box = pixel_box_to_pdf(
+                        px_box,
+                        page,
+                        scale,
+                        origin,
+                        rotation=rotation,
+                        rendered_size=rendered_size,
+                    )
+                except ValueError:
+                    continue
+                mapped_words.append([*pdf_box, w[4], *w[5:]])
+        return text, mapped_words
+
     def _tesseract(self, page):
-        tp = page.get_textpage_ocr(
-            language=self.ocr_language, dpi=300, full=True, tessdata=self.tessdata
-        )
-        return (
-            page.get_text("text", textpage=tp, sort=True),
-            page.get_text("words", textpage=tp),
-        )
+        return self._ocr_page_via_tesseract(page, self.tessdata)
 
     def _colab_runtime_flags(self) -> tuple[bool, bool, int]:
         use_colab_ocr = (
@@ -223,10 +299,10 @@ class DocumentLoader:
 
     @staticmethod
     def _image_union_area(page) -> float:
-        page_rect = page.rect
+        unrot_rect = page.rect * page.derotation_matrix
         rects = []
         for item in page.get_image_info():
-            rect = pymupdf.Rect(item["bbox"]) & page_rect
+            rect = pymupdf.Rect(item["bbox"]) & unrot_rect
             if not rect.is_empty and rect.get_area() > 0:
                 rects.append(rect)
         if not rects:
@@ -258,18 +334,46 @@ class DocumentLoader:
             len(stripped) < 500 and image_area > page.rect.get_area() * 0.65
         )
 
-    @staticmethod
-    def _render_colab_bytes(page, dpi: int = 200) -> tuple[bytes, float, tuple[int, int]]:
-        rotation = page.rotation
-        try:
-            page.set_rotation(0)
-            scale = dpi / 72.0
+    DEFAULT_COLAB_MAX_SIDE = 2400
+
+    @classmethod
+    def _render_colab_bytes(
+        cls,
+        page,
+        dpi: int = 200,
+        max_side: int | None = DEFAULT_COLAB_MAX_SIDE,
+    ):
+        """Render an upright RGB JPEG for Colab OCR with adaptive max-side downscaling.
+
+        Preserves ``page.rotation`` so rotated scans (e.g. ``rotation=270``) render
+        upright instead of sideways, while capping oversized pages (e.g. ``HOT``) so
+        the longest edge never exceeds ``max_side`` pixels.
+        """
+        from .ocr_backends import PageRenderMeta, compute_adaptive_render_scale
+
+        rotation = int(page.rotation) % 360
+        upright_rect = page.rect
+        scale = compute_adaptive_render_scale(
+            upright_rect.width,
+            upright_rect.height,
+            dpi=dpi,
+            max_side=max_side,
+        )
+        pix = page.get_pixmap(
+            matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False
+        )
+        if max_side is not None and max(pix.width, pix.height) > max_side:
+            scale = scale * (float(max_side) / float(max(pix.width, pix.height)))
             pix = page.get_pixmap(
                 matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False
             )
-            return pix.tobytes("jpg", jpg_quality=90), scale, (pix.x, pix.y)
-        finally:
-            page.set_rotation(rotation)
+        meta = PageRenderMeta(
+            rotation=rotation,
+            scale=scale,
+            origin=(int(pix.x), int(pix.y)),
+            rendered_size=(int(pix.width), int(pix.height)),
+        )
+        return pix.tobytes("jpg", jpg_quality=90), meta
 
     @staticmethod
     def _fetch_colab_payload(
@@ -294,12 +398,25 @@ class DocumentLoader:
 
     @staticmethod
     def _safe_pixel_box_to_pdf(
-        raw_box: Any, page, scale: float, origin: tuple[int, int]
+        raw_box: Any,
+        page,
+        scale: float,
+        origin: tuple[int, int] = (0, 0),
+        *,
+        rotation: int | None = None,
+        rendered_size: tuple[int, int] | None = None,
     ) -> list[float] | None:
         from .ocr_backends import pixel_box_to_pdf
 
         try:
-            return pixel_box_to_pdf(raw_box, page, scale, origin)
+            return pixel_box_to_pdf(
+                raw_box,
+                page,
+                scale,
+                origin,
+                rotation=rotation,
+                rendered_size=rendered_size,
+            )
         except ValueError:
             return None
 
@@ -309,8 +426,11 @@ class DocumentLoader:
         page,
         payload: dict,
         scale: float,
-        origin: tuple[int, int],
+        origin: tuple[int, int] = (0, 0),
         warnings: list[str] | None = None,
+        *,
+        rotation: int | None = None,
+        rendered_size: tuple[int, int] | None = None,
     ) -> list[OCRSpan]:
         spans = []
         skipped = 0
@@ -319,7 +439,14 @@ class DocumentLoader:
             raw_box = item.get("bbox")
             if not text or not raw_box:
                 continue
-            pdf_box = cls._safe_pixel_box_to_pdf(raw_box, page, scale, origin)
+            pdf_box = cls._safe_pixel_box_to_pdf(
+                raw_box,
+                page,
+                scale,
+                origin,
+                rotation=rotation,
+                rendered_size=rendered_size,
+            )
             if pdf_box is None:
                 skipped += 1
                 continue
@@ -371,17 +498,34 @@ class DocumentLoader:
 
     @classmethod
     def _decode_colab_page_payload(
-        cls, page, payload: dict, scale: float, origin: tuple[int, int]
+        cls,
+        page,
+        payload: dict,
+        scale: float,
+        origin: tuple[int, int] = (0, 0),
+        *,
+        rotation: int | None = None,
+        rendered_size: tuple[int, int] | None = None,
     ) -> tuple[list[OCRSpan], list[list[float]], list[list[float]], list[StructuredTable], list[str]]:
         extra_warnings: list[str] = list(payload.get("warnings", []))
-        spans = cls._decode_colab_ocr_spans(page, payload, scale, origin, extra_warnings)
+        spans = cls._decode_colab_ocr_spans(
+            page,
+            payload,
+            scale,
+            origin,
+            extra_warnings,
+            rotation=rotation,
+            rendered_size=rendered_size,
+        )
         skipped_regions = 0
 
         table_bboxes = []
         for box in payload.get("tables", []):
             if not box:
                 continue
-            pdf_box = cls._safe_pixel_box_to_pdf(box, page, scale, origin)
+            pdf_box = cls._safe_pixel_box_to_pdf(
+                box, page, scale, origin, rotation=rotation, rendered_size=rendered_size
+            )
             if pdf_box is None:
                 skipped_regions += 1
                 continue
@@ -392,7 +536,9 @@ class DocumentLoader:
         for box in payload.get("charts", []):
             if not box:
                 continue
-            pdf_box = cls._safe_pixel_box_to_pdf(box, page, scale, origin)
+            pdf_box = cls._safe_pixel_box_to_pdf(
+                box, page, scale, origin, rotation=rotation, rendered_size=rendered_size
+            )
             if pdf_box is None:
                 skipped_regions += 1
                 continue
@@ -404,7 +550,9 @@ class DocumentLoader:
             raw_tbl_box = tbl.get("bbox")
             if not raw_tbl_box:
                 continue
-            tbl_box = cls._safe_pixel_box_to_pdf(raw_tbl_box, page, scale, origin)
+            tbl_box = cls._safe_pixel_box_to_pdf(
+                raw_tbl_box, page, scale, origin, rotation=rotation, rendered_size=rendered_size
+            )
             if tbl_box is None:
                 skipped_regions += 1
                 continue
@@ -412,7 +560,14 @@ class DocumentLoader:
             for cell in tbl.get("cells", []):
                 raw_cell_box = cell.get("bbox")
                 if raw_cell_box is not None:
-                    cell_box = cls._safe_pixel_box_to_pdf(raw_cell_box, page, scale, origin)
+                    cell_box = cls._safe_pixel_box_to_pdf(
+                        raw_cell_box,
+                        page,
+                        scale,
+                        origin,
+                        rotation=rotation,
+                        rendered_size=rendered_size,
+                    )
                     if cell_box is None:
                         skipped_regions += 1
                 else:
@@ -450,10 +605,18 @@ class DocumentLoader:
 
         if not self.colab_settings:
             raise RuntimeError("Thiếu cấu hình Colab GPU API.")
-        img_bytes, scale, origin = self._render_colab_bytes(page, dpi=dpi)
-        payload = ocr_page_remote(self.colab_settings, img_bytes, dpi=dpi)
+        img_bytes, meta = self._render_colab_bytes(page, dpi=dpi)
+        payload = ocr_page_remote(self.colab_settings, img_bytes, dpi=meta.effective_dpi)
         warnings: list[str] = list(payload.get("warnings", []))
-        spans = self._decode_colab_ocr_spans(page, payload, scale, origin, warnings)
+        spans = self._decode_colab_ocr_spans(
+            page,
+            payload,
+            meta.scale,
+            meta.origin,
+            warnings,
+            rotation=meta.rotation,
+            rendered_size=meta.rendered_size,
+        )
         return spans, warnings
 
     def _colab_page_parse(self, page, dpi: int = 200):
@@ -461,9 +624,16 @@ class DocumentLoader:
 
         if not self.colab_settings:
             raise RuntimeError("Thiếu cấu hình Colab GPU API.")
-        img_bytes, scale, origin = self._render_colab_bytes(page, dpi=dpi)
-        payload = parse_page_remote(self.colab_settings, img_bytes, dpi=dpi)
-        return self._decode_colab_page_payload(page, payload, scale, origin)
+        img_bytes, meta = self._render_colab_bytes(page, dpi=dpi)
+        payload = parse_page_remote(self.colab_settings, img_bytes, dpi=meta.effective_dpi)
+        return self._decode_colab_page_payload(
+            page,
+            payload,
+            meta.scale,
+            meta.origin,
+            rotation=meta.rotation,
+            rendered_size=meta.rendered_size,
+        )
 
     @staticmethod
     def _safe_fetch_colab_payload(
@@ -491,12 +661,15 @@ class DocumentLoader:
         *,
         statement_hint: str | None = None,
         document_stub: Document | None = None,
-        prefetched_colab: tuple[str, dict | Exception, list[str], float, tuple[int, int]] | None = None,
+        prefetched_colab: tuple[str, dict | Exception, list[str], Any] | None = None,
     ) -> tuple[PageContent, bool]:
         """Return content and whether it is safe to cache (no transient fallback)."""
-        native_text = page.get_text("text", sort=True)
-        text = native_text
         words = page.get_text("words")
+        if int(page.rotation) % 360 != 0 and words:
+            native_text = self._upright_text_from_words(page, words)
+        else:
+            native_text = page.get_text("text", sort=True)
+        text = native_text
         method, engine = "text", None
         spans, warnings = [], []
         cacheable = True
@@ -508,7 +681,7 @@ class DocumentLoader:
             try:
                 if attempted_colab:
                     if prefetched_colab is not None:
-                        kind, payload_or_exc, extra_warnings, scale, origin = prefetched_colab
+                        kind, payload_or_exc, extra_warnings, meta = prefetched_colab
                         if isinstance(payload_or_exc, Exception):
                             raise payload_or_exc
                         warnings.extend(extra_warnings)
@@ -519,11 +692,24 @@ class DocumentLoader:
                                 remote_chart_bboxes,
                                 remote_structured_tables,
                                 remote_warnings,
-                            ) = self._decode_colab_page_payload(page, payload_or_exc, scale, origin)
+                            ) = self._decode_colab_page_payload(
+                                page,
+                                payload_or_exc,
+                                meta.scale,
+                                meta.origin,
+                                rotation=meta.rotation,
+                                rendered_size=meta.rendered_size,
+                            )
                         else:
                             remote_warnings = list(payload_or_exc.get("warnings", []))
                             spans = self._decode_colab_ocr_spans(
-                                page, payload_or_exc, scale, origin, remote_warnings
+                                page,
+                                payload_or_exc,
+                                meta.scale,
+                                meta.origin,
+                                remote_warnings,
+                                rotation=meta.rotation,
+                                rendered_size=meta.rendered_size,
                             )
                     elif use_colab_page_pipeline:
                         from .colab_client import ColabGPUError
@@ -655,6 +841,7 @@ class DocumentLoader:
             words=words,
             width=page.cropbox.width,
             height=page.cropbox.height,
+            rotation=int(page.rotation) % 360,
             extraction_method=method,
             ocr_engine=engine,
             ocr_lines=spans,
@@ -665,12 +852,8 @@ class DocumentLoader:
         active_kind = statement_kind(text) or statement_hint
         if engine == "tesseract" and self.best_tessdata and active_kind:
             try:
-                secondary = page.get_textpage_ocr(
-                    language=self.ocr_language, dpi=300, full=True, tessdata=self.best_tessdata
-                )
-                content.secondary_words = [
-                    list(word) for word in page.get_text("words", textpage=secondary)
-                ]
+                _, sec_words = self._ocr_page_via_tesseract(page, self.best_tessdata)
+                content.secondary_words = [list(word) for word in sec_words]
             except (RuntimeError, ValueError, OSError):
                 cacheable = False
                 content.warnings.append(f"Trang {content.page}: OCR bổ sung không thành công.")
@@ -800,7 +983,7 @@ class DocumentLoader:
             in_flight_limit = workers + 1
 
             def _drain_one() -> None:
-                kind, page_obj, cache_file, item, scale, origin = pending.popleft()
+                kind, page_obj, cache_file, item, meta = pending.popleft()
                 if kind == "cached":
                     _record_page(item, None, False)
                     return
@@ -812,7 +995,7 @@ class DocumentLoader:
                 content, cacheable = self._extract_page(
                     page_obj,
                     statement_hint=statement_hint,
-                    prefetched_colab=(fetch_kind, payload_or_exc, extra_warnings, scale, origin),
+                    prefetched_colab=(fetch_kind, payload_or_exc, extra_warnings, meta),
                 )
                 _record_page(content, cache_file, cacheable)
 
@@ -824,22 +1007,26 @@ class DocumentLoader:
                             cached = PageContent.model_validate_json(
                                 cache_file.read_text(encoding="utf-8")
                             )
-                            pending.append(("cached", page, None, cached, 1.0, (0, 0)))
+                            pending.append(("cached", page, None, cached, None))
                         else:
-                            native_text = page.get_text("text", sort=True)
-                            if not self._page_needs_ocr(page, native_text):
-                                pending.append(("sync", page, cache_file, None, 1.0, (0, 0)))
+                            words = page.get_text("words")
+                            if int(page.rotation) % 360 != 0 and words:
+                                native_text = self._upright_text_from_words(page, words)
                             else:
-                                img_bytes, scale, origin = self._render_colab_bytes(page, dpi=colab_dpi)
+                                native_text = page.get_text("text", sort=True)
+                            if not self._page_needs_ocr(page, native_text):
+                                pending.append(("sync", page, cache_file, None, None))
+                            else:
+                                img_bytes, meta = self._render_colab_bytes(page, dpi=colab_dpi)
                                 future = pool.submit(
                                     self._safe_fetch_colab_payload,
                                     self.colab_settings,
                                     img_bytes,
-                                    dpi=colab_dpi,
+                                    dpi=meta.effective_dpi,
                                     use_page_pipeline=use_colab_page_pipeline,
                                     page_num=i + 1,
                                 )
-                                pending.append(("colab", page, cache_file, future, scale, origin))
+                                pending.append(("colab", page, cache_file, future, meta))
                         while sum(1 for entry in pending if entry[0] == "colab") >= in_flight_limit:
                             _drain_one()
                     while pending:

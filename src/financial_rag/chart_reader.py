@@ -54,20 +54,29 @@ class ChartReader:
         document: Document,
     ) -> list[ChartExtractionResult]:
         results: list[ChartExtractionResult] = []
-        page_rect = doc_page.rect
+        unrot_rect = doc_page.rect * doc_page.derotation_matrix
+        rot_mat = doc_page.rotation_matrix
+        derot_mat = doc_page.derotation_matrix
 
         for chart_idx, bbox in enumerate(chart_boxes):
             x0, y0, x1, y1 = bbox
-            clip_rect = pymupdf.Rect(x0, y0, x1, y1) & page_rect
+            clip_rect = pymupdf.Rect(x0, y0, x1, y1) & unrot_rect
             if clip_rect.is_empty or clip_rect.width < 50 or clip_rect.height < 50:
                 continue
 
-            title_rect = pymupdf.Rect(x0, max(0.0, y0 - 45), x1, y0 + 10) & page_rect
+            vis_box = clip_rect * rot_mat
+            vis_title = pymupdf.Rect(
+                vis_box.x0, max(0.0, vis_box.y0 - 45), vis_box.x1, vis_box.y0 + 10
+            ) & doc_page.rect
+            title_rect = (vis_title * derot_mat) & unrot_rect
             title_text = doc_page.get_text("text", clip=title_rect).strip()
             lines = [line.strip() for line in title_text.splitlines() if line.strip()]
             title = lines[0] if lines else f"Biểu đồ trang {page_num}"
 
-            full_chart_rect = pymupdf.Rect(x0, max(0.0, y0 - 45), x1, y1) & page_rect
+            vis_full_chart = pymupdf.Rect(
+                vis_box.x0, max(0.0, vis_box.y0 - 45), vis_box.x1, vis_box.y1
+            ) & doc_page.rect
+            full_chart_rect = (vis_full_chart * derot_mat) & unrot_rect
             raw_text = doc_page.get_text("text", clip=full_chart_rect)
 
             unit = self._detect_unit(raw_text)
@@ -101,7 +110,7 @@ class ChartReader:
                     scale = self.dpi / 72.0
                     pix = doc_page.get_pixmap(
                         matrix=pymupdf.Matrix(scale, scale),
-                        clip=full_chart_rect,
+                        clip=vis_full_chart,
                         colorspace=pymupdf.csRGB,
                         alpha=False,
                     )

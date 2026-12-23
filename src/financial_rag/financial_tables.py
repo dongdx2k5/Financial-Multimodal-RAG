@@ -812,6 +812,70 @@ def _evaluate_code_label_signal(
     return tt99, tt200
 
 
+def _unrot_box_to_upright(
+    box: Sequence[float], rotation: int, unrot_w: float, unrot_h: float
+) -> list[float]:
+    x0, y0, x1, y1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    rot = int(rotation) % 360
+    if rot == 90:
+        return [unrot_h - y1, x0, unrot_h - y0, x1]
+    if rot == 180:
+        return [unrot_w - x1, unrot_h - y1, unrot_w - x0, unrot_h - y0]
+    if rot == 270:
+        return [y0, unrot_w - x1, y1, unrot_w - x0]
+    return [x0, y0, x1, y1]
+
+
+def _upright_box_to_unrot(
+    box: Sequence[float], rotation: int, unrot_w: float, unrot_h: float
+) -> list[float]:
+    vx0, vy0, vx1, vy1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    rot = int(rotation) % 360
+    if rot == 90:
+        ux0, uy0, ux1, uy1 = vy0, unrot_h - vx1, vy1, unrot_h - vx0
+    elif rot == 180:
+        ux0, uy0, ux1, uy1 = unrot_w - vx1, unrot_h - vy1, unrot_w - vx0, unrot_h - vy0
+    elif rot == 270:
+        ux0, uy0, ux1, uy1 = unrot_w - vy1, vx0, unrot_w - vy0, vx1
+    else:
+        ux0, uy0, ux1, uy1 = vx0, vy0, vx1, vy1
+    return [
+        max(0.0, min(ux0, unrot_w)),
+        max(0.0, min(uy0, unrot_h)),
+        max(0.0, min(ux1, unrot_w)),
+        max(0.0, min(uy1, unrot_h)),
+    ]
+
+
+def _upright_page_view(page: PageContent) -> tuple[PageContent, tuple[int, float, float] | None]:
+    """Project a rotated PageContent's unrotated word boxes into upright visual space."""
+    rot = int(getattr(page, "rotation", 0) or 0) % 360
+    if rot not in {90, 180, 270} or page.width <= 0 or page.height <= 0:
+        return page, None
+    unrot_w, unrot_h = float(page.width), float(page.height)
+    vis_w, vis_h = (unrot_h, unrot_w) if rot in {90, 270} else (unrot_w, unrot_h)
+    up_words = [
+        [*_unrot_box_to_upright(w[:4], rot, unrot_w, unrot_h), *w[4:]]
+        for w in page.words
+        if len(w) >= 5
+    ]
+    up_secondary = [
+        [*_unrot_box_to_upright(w[:4], rot, unrot_w, unrot_h), *w[4:]]
+        for w in page.secondary_words
+        if len(w) >= 5
+    ]
+    up_page = page.model_copy(
+        update={
+            "rotation": 0,
+            "width": vis_w,
+            "height": vis_h,
+            "words": up_words,
+            "secondary_words": up_secondary,
+        }
+    )
+    return up_page, (rot, unrot_w, unrot_h)
+
+
 def detect_accounting_standard(
     pages: Document | Sequence[PageContent] | PageContent | str,
     *,
@@ -840,7 +904,8 @@ def detect_accounting_standard(
     saw_280 = False
     active_kind: str | None = None
 
-    for page in page_list:
+    for raw_page in page_list:
+        page, _ = _upright_page_view(raw_page)
         detected_kind = statement_kind(page.text)
         kind = detected_kind or (active_kind if page.words else None)
         if detected_kind is not None:
@@ -1050,6 +1115,7 @@ def _detect_statement_unit(text: str) -> str | None:
 
 
 def extract_statement(page: PageContent, document: Document, context: dict | None = None):
+    page, inv_rot_info = _upright_page_view(page)
     kind = statement_kind(page.text)
     if not page.words or not page.width:
         if context:
@@ -1292,6 +1358,9 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
             if all(w[2] < starts for w in previous):
                 bbox[1] = min(bbox[1], min(w[1] for w in previous) - 2)
         body = " | ".join(f"{v['period_label']}: {v['raw_value']} {v['unit']}" for v in values)
+        row_bbox = (
+            _upright_box_to_unrot(bbox, *inv_rot_info) if inv_rot_info is not None else bbox
+        )
         chunks.append(
             Chunk(
                 id=_stable_id(document.id, page.page, kind, code, row_index),
@@ -1302,7 +1371,7 @@ def extract_statement(page: PageContent, document: Document, context: dict | Non
                 year=document.year,
                 scope=document.scope,
                 text=f"{metrics_map[kind][code]} (mã {code}; {document.scope}): {body}",
-                bbox=bbox,
+                bbox=row_bbox,
                 extraction_method=page.extraction_method,
                 financial_rows=values,
                 accounting_standard=detected_std,

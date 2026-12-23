@@ -19,10 +19,14 @@ def recover_codes(page, content, tessdata, statement_hint: str | None = None):
     if content.extraction_method != "ocr" or kind != "cashflow":
         content.code_recovery_version = 1
         return
-    width = content.width
+    from .financial_tables import _upright_page_view
+
+    up_content, _ = _upright_page_view(content)
+    width = up_content.width
+    height = up_content.height
     codes = METRICS["cashflow"]
-    for y, words in spatial_lines(content.words):
-        if not content.height * 0.25 < y < content.height * 0.88:
+    for y, words in spatial_lines(up_content.words):
+        if not height * 0.25 < y < height * 0.88:
             continue
         numeric = [
             w for w in words if w[0] > width * 0.55 and len(w[4]) > 6 and money(w[4]) is not None
@@ -31,14 +35,14 @@ def recover_codes(page, content, tessdata, statement_hint: str | None = None):
             continue
         existing = [
             w
-            for w in content.words + content.secondary_words
+            for w in up_content.words + up_content.secondary_words
             if abs((w[1] + w[3]) / 2 - y) <= 4
             and width * 0.43 < (w[0] + w[2]) / 2 < width * 0.5
             and w[4].strip(".") in codes
         ]
         if existing:
             continue
-        clip = pymupdf.Rect(width * 0.42, y - 9, width * 0.94, y + 9)
+        clip = pymupdf.Rect(width * 0.42, y - 9, width * 0.94, y + 9) & page.rect
         try:
             pix = page.get_pixmap(matrix=pymupdf.Matrix(4, 4), clip=clip)
             data = pix.pdfocr_tobytes(language="eng", tessdata=tessdata)
@@ -121,7 +125,6 @@ def suggest_vlm_recovery_for_failed_checks(
         return {}, []
 
     render_dpi = int(dpi or getattr(settings, "colab_ocr_dpi", 200) or 200)
-    scale = max(render_dpi, 150) / 72.0
     suggestions: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
 
@@ -130,34 +133,42 @@ def suggest_vlm_recovery_for_failed_checks(
             if not 1 <= page_num <= len(pdf):
                 continue
             page = pdf[page_num - 1]
-            rotation = page.rotation
-            try:
-                page.set_rotation(0)
-                bounds = pymupdf.Rect(page.rect)
-                x0 = min(f.bbox[0] for f in page_facts)
-                y0 = min(f.bbox[1] for f in page_facts)
-                x1 = max(f.bbox[2] for f in page_facts)
-                y1 = max(f.bbox[3] for f in page_facts)
-                clip = (
-                    pymupdf.Rect(
-                        max(bounds.x0, x0 - 20.0),
-                        max(bounds.y0, y0 - 24.0),
-                        min(bounds.x1, x1 + 20.0),
-                        min(bounds.y1, y1 + 24.0),
-                    )
-                    & bounds
+            unrot_bounds = page.rect * page.derotation_matrix
+            rot_mat = page.rotation_matrix
+            derot_mat = page.derotation_matrix
+            vis_rects = [pymupdf.Rect(f.bbox) * rot_mat for f in page_facts]
+            vx0 = min(r.x0 for r in vis_rects)
+            vy0 = min(r.y0 for r in vis_rects)
+            vx1 = max(r.x1 for r in vis_rects)
+            vy1 = max(r.y1 for r in vis_rects)
+            vis_clip = (
+                pymupdf.Rect(
+                    max(page.rect.x0, vx0 - 20.0),
+                    max(page.rect.y0, vy0 - 24.0),
+                    min(page.rect.x1, vx1 + 20.0),
+                    min(page.rect.y1, vy1 + 24.0),
                 )
-                if clip.is_empty or clip.width < 10 or clip.height < 10:
-                    continue
-                pix = page.get_pixmap(
-                    matrix=pymupdf.Matrix(scale, scale),
-                    clip=clip,
-                    colorspace=pymupdf.csRGB,
-                    alpha=False,
-                )
-                img_bytes = pix.tobytes("jpg", jpg_quality=92)
-            finally:
-                page.set_rotation(rotation)
+                & page.rect
+            )
+            if (
+                vis_clip.is_empty
+                or vis_clip.width < 10
+                or vis_clip.height < 10
+                or ((vis_clip * derot_mat) & unrot_bounds).is_empty
+            ):
+                continue
+            from .ocr_backends import compute_adaptive_render_scale
+
+            crop_scale = compute_adaptive_render_scale(
+                vis_clip.width, vis_clip.height, dpi=max(render_dpi, 150), max_side=2400
+            )
+            pix = page.get_pixmap(
+                matrix=pymupdf.Matrix(crop_scale, crop_scale),
+                clip=vis_clip,
+                colorspace=pymupdf.csRGB,
+                alpha=False,
+            )
+            img_bytes = pix.tobytes("jpg", jpg_quality=92)
 
             row_specs = [
                 {

@@ -142,7 +142,7 @@ def test_vietocr_receives_upright_page_and_restores_pdf_rotation(rotation, fail)
     failure = OCREngineUnavailable("recognizer failed")
 
     def recognize_upright(page, dpi):
-        assert page.rotation == 0
+        assert page.rotation == rotation
         assert list(page.rect) == [0, 0, 200, 300]
         assert dpi == 144
         if fail:
@@ -151,7 +151,8 @@ def test_vietocr_receives_upright_page_and_restores_pdf_rotation(rotation, fail)
 
     backend._extract_upright = recognize_upright
     with pymupdf.open() as doc:
-        page = doc.new_page(width=200, height=300)
+        raw_w, raw_h = (300, 200) if rotation in {90, 270} else (200, 300)
+        page = doc.new_page(width=raw_w, height=raw_h)
         page.set_rotation(rotation)
         if fail:
             with pytest.raises(OCREngineUnavailable) as caught:

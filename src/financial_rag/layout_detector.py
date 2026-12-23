@@ -171,85 +171,98 @@ class YOLOLayoutDetector:
     def detect(self, page: pymupdf.Page) -> dict[str, list[list[float]]]:
         import numpy as np
 
+        from .ocr_backends import pixel_box_to_pdf
+
         session = self._load_session()
-        rotation = page.rotation
-        try:
-            page.set_rotation(0)
-            page_rect = page.rect
-            scale = min(self.imgsz / max(page_rect.width, 1.0), self.imgsz / max(page_rect.height, 1.0))
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False)
-            img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
-            canvas = np.full((self.imgsz, self.imgsz, 3), 114, dtype=np.float32)
-            h = min(pix.height, self.imgsz)
-            w = min(pix.width, self.imgsz)
-            canvas[:h, :w] = img[:h, :w]
-            arr = canvas / 255.0
-            tensor = np.transpose(arr, (2, 0, 1))[None, ...]
-            input_name = session.get_inputs()[0].name
-            outputs = session.run(None, {input_name: tensor})[0]
-            preds = np.squeeze(outputs, axis=0)
-            if preds.ndim != 2:
-                raise LayoutDetectionError("Output của model YOLO ONNX không đúng định dạng.")
-            if preds.shape[0] < preds.shape[1] and not (
-                self.layout_format == "doclayout_yolo" and preds.shape[1] == 6
-            ):
-                preds = preds.T  # Shape (N, 4 + num_classes) or (N, 6)
-            if preds.shape[1] < 6:
-                raise LayoutDetectionError("Output của model YOLO ONNX không đúng định dạng.")
+        rotation = int(page.rotation) % 360
+        page_rect = page.rect
+        scale = min(
+            self.imgsz / max(page_rect.width, 1.0), self.imgsz / max(page_rect.height, 1.0)
+        )
+        pix = page.get_pixmap(
+            matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False
+        )
+        rendered_size = (int(pix.width), int(pix.height))
+        origin = (int(pix.x), int(pix.y))
+        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        canvas = np.full((self.imgsz, self.imgsz, 3), 114, dtype=np.float32)
+        h = min(pix.height, self.imgsz)
+        w = min(pix.width, self.imgsz)
+        canvas[:h, :w] = img[:h, :w]
+        arr = canvas / 255.0
+        tensor = np.transpose(arr, (2, 0, 1))[None, ...]
+        input_name = session.get_inputs()[0].name
+        outputs = session.run(None, {input_name: tensor})[0]
+        preds = np.squeeze(outputs, axis=0)
+        if preds.ndim != 2:
+            raise LayoutDetectionError("Output của model YOLO ONNX không đúng định dạng.")
+        if preds.shape[0] < preds.shape[1] and not (
+            self.layout_format == "doclayout_yolo" and preds.shape[1] == 6
+        ):
+            preds = preds.T  # Shape (N, 4 + num_classes) or (N, 6)
+        if preds.shape[1] < 6:
+            raise LayoutDetectionError("Output của model YOLO ONNX không đúng định dạng.")
 
-            is_post_nms = self.layout_format == "doclayout_yolo" or (
-                self.layout_format == "auto"
-                and preds.shape[1] == 6
-                and 0 < preds.shape[0] <= 1000
-                and bool(np.allclose(preds[:, 5], np.round(preds[:, 5])))
-            )
+        is_post_nms = self.layout_format == "doclayout_yolo" or (
+            self.layout_format == "auto"
+            and preds.shape[1] == 6
+            and 0 < preds.shape[0] <= 1000
+            and bool(np.allclose(preds[:, 5], np.round(preds[:, 5])))
+        )
 
-            if is_post_nms:
-                confidences = preds[:, 4]
-                class_ids = np.rint(preds[:, 5]).astype(int)
-                mask = confidences >= self.conf_threshold
-                if not np.any(mask):
-                    return {"tables": [], "charts": []}
-                boxes_xyxy = preds[mask, :4] / scale
-                confidences = confidences[mask]
-                class_ids = class_ids[mask]
+        if is_post_nms:
+            confidences = preds[:, 4]
+            class_ids = np.rint(preds[:, 5]).astype(int)
+            mask = confidences >= self.conf_threshold
+            if not np.any(mask):
+                return {"tables": [], "charts": []}
+            boxes_px = preds[mask, :4]
+            confidences = confidences[mask]
+            class_ids = class_ids[mask]
+            table_ids = self.table_class_ids or (DOCLAYOUT_TABLE_CLASS,)
+            chart_ids = self.chart_class_ids or (DOCLAYOUT_FIGURE_CLASS,)
+        else:
+            xywh = preds[:, :4]
+            num_classes = preds.shape[1] - 4
+            class_scores = preds[:, 4:]
+            class_ids = np.argmax(class_scores, axis=1)
+            confidences = class_scores[np.arange(len(class_scores)), class_ids]
+            mask = confidences >= self.conf_threshold
+            if not np.any(mask):
+                return {"tables": [], "charts": []}
+            xywh = xywh[mask]
+            confidences = confidences[mask]
+            class_ids = class_ids[mask]
+            boxes_px = np.empty_like(xywh)
+            boxes_px[:, 0] = xywh[:, 0] - xywh[:, 2] / 2
+            boxes_px[:, 1] = xywh[:, 1] - xywh[:, 3] / 2
+            boxes_px[:, 2] = xywh[:, 0] + xywh[:, 2] / 2
+            boxes_px[:, 3] = xywh[:, 1] + xywh[:, 3] / 2
+            if num_classes >= 10:
                 table_ids = self.table_class_ids or (DOCLAYOUT_TABLE_CLASS,)
                 chart_ids = self.chart_class_ids or (DOCLAYOUT_FIGURE_CLASS,)
             else:
-                xywh = preds[:, :4]
-                num_classes = preds.shape[1] - 4
-                class_scores = preds[:, 4:]
-                class_ids = np.argmax(class_scores, axis=1)
-                confidences = class_scores[np.arange(len(class_scores)), class_ids]
-                mask = confidences >= self.conf_threshold
-                if not np.any(mask):
-                    return {"tables": [], "charts": []}
-                xywh = xywh[mask]
-                confidences = confidences[mask]
-                class_ids = class_ids[mask]
-                boxes_xyxy = np.empty_like(xywh)
-                boxes_xyxy[:, 0] = (xywh[:, 0] - xywh[:, 2] / 2) / scale
-                boxes_xyxy[:, 1] = (xywh[:, 1] - xywh[:, 3] / 2) / scale
-                boxes_xyxy[:, 2] = (xywh[:, 0] + xywh[:, 2] / 2) / scale
-                boxes_xyxy[:, 3] = (xywh[:, 1] + xywh[:, 3] / 2) / scale
-                if num_classes >= 10:
-                    table_ids = self.table_class_ids or (DOCLAYOUT_TABLE_CLASS,)
-                    chart_ids = self.chart_class_ids or (DOCLAYOUT_FIGURE_CLASS,)
-                else:
-                    table_ids = self.table_class_ids or (0,)
-                    chart_ids = self.chart_class_ids or (1,)
+                table_ids = self.table_class_ids or (0,)
+                chart_ids = self.chart_class_ids or (1,)
 
-            result: dict[str, list[list[float]]] = {"tables": [], "charts": []}
-            for target_ids, label in [(table_ids, "tables"), (chart_ids, "charts")]:
-                cls_mask = np.isin(class_ids, target_ids)
-                if not np.any(cls_mask):
+        result: dict[str, list[list[float]]] = {"tables": [], "charts": []}
+        for target_ids, label in [(table_ids, "tables"), (chart_ids, "charts")]:
+            cls_mask = np.isin(class_ids, target_ids)
+            if not np.any(cls_mask):
+                continue
+            cls_boxes = boxes_px[cls_mask]
+            cls_scores = confidences[cls_mask]
+            for idx in self._nms(cls_boxes, cls_scores, self.iou_threshold):
+                try:
+                    pdf_box = pixel_box_to_pdf(
+                        cls_boxes[idx].tolist(),
+                        page,
+                        scale,
+                        origin,
+                        rotation=rotation,
+                        rendered_size=rendered_size,
+                    )
+                except ValueError:
                     continue
-                cls_boxes = boxes_xyxy[cls_mask]
-                cls_scores = confidences[cls_mask]
-                for idx in self._nms(cls_boxes, cls_scores, self.iou_threshold):
-                    norm = normalize_box(cls_boxes[idx].tolist(), page_rect.width, page_rect.height)
-                    if norm:
-                        result[label].append(norm)
-            return result
-        finally:
-            page.set_rotation(rotation)
+                result[label].append(pdf_box)
+        return result

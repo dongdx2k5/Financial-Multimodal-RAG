@@ -50,6 +50,7 @@ class PageContent(BaseModel):
     words: list[list[Any]] = Field(default_factory=list)
     width: float = 0
     height: float = 0
+    rotation: int = 0
     extraction_method: str = "text"
     secondary_words: list[list[Any]] = Field(default_factory=list)
     recovered_codes: list[dict[str, Any]] = Field(default_factory=list)

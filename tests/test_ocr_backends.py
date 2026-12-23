@@ -8,7 +8,10 @@ from financial_rag.ocr_backends import (
     OCREngineUnavailable,
     OCRLine,
     OCRResult,
+    PageRenderMeta,
     VietOCRBackend,
+    compute_adaptive_render_scale,
+    pdf_box_to_pixel,
     pixel_box_to_pdf,
     vietocr_inference_config,
 )
@@ -125,3 +128,166 @@ def test_quad_coordinates():
         page = doc.new_page(width=100, height=100)
         box = np.array([[10, 10], [40, 12], [38, 30], [8, 28]])
         assert pixel_box_to_pdf(box, page, 2) == [4, 5, 20, 15]
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_render_colab_bytes_preserves_upright_orientation_and_roundtrips_bbox(rotation):
+    from financial_rag.ingestion import DocumentLoader
+
+    with pymupdf.open() as doc:
+        # For 90/270, raw stored page is landscape 842x595 so upright display is portrait 595x842.
+        raw_w, raw_h = (842.0, 595.0) if rotation in {90, 270} else (595.0, 842.0)
+        page = doc.new_page(width=raw_w, height=raw_h)
+        page.set_rotation(rotation)
+
+        img_bytes, meta = DocumentLoader._render_colab_bytes(page, dpi=200)
+        assert isinstance(meta, PageRenderMeta)
+        assert meta.rotation == rotation
+        assert page.rotation == rotation
+        assert meta.scale == pytest.approx(200.0 / 72.0)
+        assert meta.orientation == "portrait"
+        assert meta.height_px > meta.width_px
+
+        decoded_pix = pymupdf.Pixmap(img_bytes)
+        assert (decoded_pix.width, decoded_pix.height) == meta.rendered_size
+
+        # Round-trip a cell box on the upright rendered image -> unrotated PDF -> back to pixels.
+        upright_px_box = [120.0, 340.0, 980.0, 410.0]
+        pdf_box = pixel_box_to_pdf(
+            upright_px_box,
+            page,
+            meta.scale,
+            meta.origin,
+            rotation=meta.rotation,
+            rendered_size=meta.rendered_size,
+        )
+        roundtrip_px = pdf_box_to_pixel(
+            pdf_box,
+            page,
+            meta.scale,
+            meta.origin,
+            rotation=meta.rotation,
+            rendered_size=meta.rendered_size,
+        )
+        assert roundtrip_px == pytest.approx(upright_px_box, abs=1e-3)
+
+        # Verify that drawing pdf_box on the PDF page highlights the exact upright region!
+        page.draw_rect(pymupdf.Rect(pdf_box), color=(1, 0, 0), fill=(1, 0, 0))
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(meta.scale, meta.scale), alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        red_ys, red_xs = np.where((arr[:, :, 0] > 200) & (arr[:, :, 1] < 50))
+        assert red_xs.min() == pytest.approx(upright_px_box[0], abs=2.0)
+        assert red_ys.min() == pytest.approx(upright_px_box[1], abs=2.0)
+        assert red_xs.max() == pytest.approx(upright_px_box[2], abs=2.0)
+        assert red_ys.max() == pytest.approx(upright_px_box[3], abs=2.0)
+
+
+def test_render_colab_bytes_downscales_oversized_pages_within_max_side():
+    from financial_rag.ingestion import DocumentLoader
+
+    with pymupdf.open() as doc:
+        # Standard A4 stays at exact 200 DPI.
+        a4 = doc.new_page(width=595.44, height=842.04)
+        _, a4_meta = DocumentLoader._render_colab_bytes(a4, dpi=200, max_side=2400)
+        assert a4_meta.scale == pytest.approx(200.0 / 72.0)
+        assert max(a4_meta.rendered_size) <= 2400
+
+        # Oversized HOT-like page (1872 x 2792 pt) must be capped to <= 2400 px longest side.
+        oversized = doc.new_page(width=1872.0, height=2792.0)
+        _, hot_meta = DocumentLoader._render_colab_bytes(oversized, dpi=200, max_side=2400)
+        assert hot_meta.scale < (200.0 / 72.0)
+        assert max(hot_meta.rendered_size) <= 2400
+        assert hot_meta.orientation == "portrait"
+
+        px_box = [200.0, 400.0, 1400.0, 1800.0]
+        pdf_box = pixel_box_to_pdf(
+            px_box,
+            oversized,
+            hot_meta.scale,
+            hot_meta.origin,
+            rotation=hot_meta.rotation,
+            rendered_size=hot_meta.rendered_size,
+        )
+        assert pdf_box_to_pixel(
+            pdf_box,
+            oversized,
+            hot_meta.scale,
+            hot_meta.origin,
+            rotation=hot_meta.rotation,
+            rendered_size=hot_meta.rendered_size,
+        ) == pytest.approx(px_box, abs=1e-3)
+        assert compute_adaptive_render_scale(595.0, 842.0, dpi=200, max_side=2400) == pytest.approx(
+            200.0 / 72.0
+        )
+
+
+def test_rotated_270_statement_extraction_keeps_unrotated_chunk_bboxes():
+    from financial_rag.financial_tables import extract_statement
+    from financial_rag.ingestion import DocumentLoader
+    from financial_rag.models import Document, PageContent
+
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=842.0, height=595.0)
+        page.set_rotation(270)
+        _, meta = DocumentLoader._render_colab_bytes(page, dpi=200)
+
+        def to_px(vx0, vy0, vx1, vy1):
+            return [vx0 * meta.scale, vy0 * meta.scale, vx1 * meta.scale, vy1 * meta.scale]
+
+        payload = {
+            "lines": [
+                {"text": "BÁO CÁO TÌNH HÌNH TÀI CHÍNH RIÊNG", "bbox": to_px(80, 40, 500, 60)},
+                {"text": "Đơn vị tính: VND", "bbox": to_px(420, 75, 550, 90)},
+                {"text": "TÀI SẢN", "bbox": to_px(40, 110, 140, 126)},
+                {"text": "Mã số", "bbox": to_px(255, 110, 290, 126)},
+                {"text": "30/06/2026", "bbox": to_px(370, 110, 445, 126)},
+                {"text": "01/01/2026", "bbox": to_px(475, 110, 550, 126)},
+                {"text": "TÀI SẢN NGẮN HẠN", "bbox": to_px(40, 160, 210, 176)},
+                {"text": "100", "bbox": to_px(262, 160, 284, 176)},
+                {"text": "150.000.000", "bbox": to_px(375, 160, 445, 176)},
+                {"text": "120.000.000", "bbox": to_px(480, 160, 550, 176)},
+            ],
+            "tables": [to_px(35, 105, 560, 200)],
+            "charts": [],
+            "structured_tables": [],
+            "warnings": [],
+        }
+        spans, tables, _, _, warnings = DocumentLoader._decode_colab_page_payload(
+            page,
+            payload,
+            meta.scale,
+            meta.origin,
+            rotation=meta.rotation,
+            rendered_size=meta.rendered_size,
+        )
+        assert not warnings
+        assert len(tables) == 1
+
+        content = PageContent(
+            page=1,
+            text="\n".join(s.text for s in spans),
+            words=[[*s.bbox, s.text, 0, idx, 0] for idx, s in enumerate(spans)],
+            width=page.cropbox.width,
+            height=page.cropbox.height,
+            rotation=page.rotation,
+            extraction_method="ocr",
+            ocr_engine="colab_gpu",
+            ocr_lines=spans,
+        )
+        doc_model = Document(id="vph-rot270", source="vph.pdf", pages=[content], scope="separate")
+        rows, row_warnings = extract_statement(content, doc_model)
+        assert not row_warnings
+        assert len(rows) == 1
+        assert rows[0].financial_rows[0]["metric_code"] == "100"
+        assert rows[0].financial_rows[0]["value"] == 150_000_000
+        # Chunk bbox must be in unrotated PDF space so projecting to pixels matches upright row y=160..176!
+        px_highlight = pdf_box_to_pixel(
+            rows[0].bbox,
+            page,
+            meta.scale,
+            meta.origin,
+            rotation=meta.rotation,
+            rendered_size=meta.rendered_size,
+        )
+        assert px_highlight[1] == pytest.approx(157.0 * meta.scale, abs=4.0 * meta.scale)
+        assert px_highlight[3] == pytest.approx(179.0 * meta.scale, abs=4.0 * meta.scale)

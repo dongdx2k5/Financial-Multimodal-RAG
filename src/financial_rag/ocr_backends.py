@@ -48,17 +48,105 @@ class OCRResult:
         return [[*line.bbox, line.text, 0, i, 0] for i, line in enumerate(self.lines)]
 
 
+@dataclass(frozen=True)
+class PageRenderMeta:
+    """Coordinate-mapping metadata for an upright rendered PDF page pixmap."""
+
+    rotation: int
+    scale: float
+    origin: tuple[int, int] = (0, 0)
+    rendered_size: tuple[int, int] = (0, 0)
+
+    @property
+    def width_px(self) -> int:
+        return self.rendered_size[0]
+
+    @property
+    def height_px(self) -> int:
+        return self.rendered_size[1]
+
+    @property
+    def effective_dpi(self) -> int:
+        return max(72, round(self.scale * 72.0))
+
+    @property
+    def orientation(self) -> str:
+        return "portrait" if self.rendered_size[1] >= self.rendered_size[0] else "landscape"
+
+
+def _normalize_rotation(rotation: int) -> int:
+    rot = int(rotation) % 360
+    if rot not in {0, 90, 180, 270}:
+        raise ValueError(f"Unsupported PDF page rotation: {rotation}")
+    return rot
+
+
+def _matrices_for_page(
+    page: pymupdf.Page, rotation: int | None = None
+) -> tuple[pymupdf.Matrix, pymupdf.Matrix, pymupdf.Rect]:
+    """Return (rotation_matrix, derotation_matrix, unrotated_bounds) without mutating page."""
+    current_rot = _normalize_rotation(page.rotation)
+    target_rot = current_rot if rotation is None else _normalize_rotation(rotation)
+    unrotated_bounds = page.rect * page.derotation_matrix
+    if target_rot == current_rot:
+        return page.rotation_matrix, page.derotation_matrix, unrotated_bounds
+
+    uw = float(unrotated_bounds.width)
+    uh = float(unrotated_bounds.height)
+    if target_rot == 0:
+        rot_mat = pymupdf.Matrix(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        derot_mat = pymupdf.Matrix(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    elif target_rot == 90:
+        rot_mat = pymupdf.Matrix(0.0, 1.0, -1.0, 0.0, uh, 0.0)
+        derot_mat = pymupdf.Matrix(0.0, -1.0, 1.0, 0.0, 0.0, uh)
+    elif target_rot == 180:
+        rot_mat = pymupdf.Matrix(-1.0, 0.0, 0.0, -1.0, uw, uh)
+        derot_mat = pymupdf.Matrix(-1.0, 0.0, 0.0, -1.0, uw, uh)
+    else:  # 270
+        rot_mat = pymupdf.Matrix(0.0, -1.0, 1.0, 0.0, 0.0, uw)
+        derot_mat = pymupdf.Matrix(0.0, 1.0, -1.0, 0.0, uw, 0.0)
+    return rot_mat, derot_mat, unrotated_bounds
+
+
+def compute_adaptive_render_scale(
+    width_pt: float,
+    height_pt: float,
+    *,
+    dpi: int = 200,
+    max_side: int | None = 2400,
+) -> float:
+    """Compute pixmap render scale: keep target DPI on standard pages, cap oversized pages."""
+    if not isfinite(dpi) or dpi <= 0:
+        raise ValueError("Render DPI must be positive and finite")
+    base_scale = float(dpi) / 72.0
+    if max_side is None:
+        return base_scale
+    if not isfinite(max_side) or max_side <= 0:
+        raise ValueError("max_side must be positive and finite when provided")
+    long_side_pt = max(float(width_pt), float(height_pt))
+    if not isfinite(long_side_pt) or long_side_pt <= 0:
+        return base_scale
+    if long_side_pt * base_scale > float(max_side):
+        return float(max_side) / long_side_pt
+    return base_scale
+
+
 def pixel_box_to_pdf(
     box: Any,
     page: pymupdf.Page,
     scale: float,
     origin: tuple[float, float] = (0, 0),
+    *,
+    rotation: int | None = None,
+    rendered_size: tuple[int, int] | None = None,
 ) -> list[float]:
-    """Map an image rectangle/quad to a clamped unrotated PDF bounding box.
+    """Map an upright image rectangle/quad back to a clamped unrotated PDF bounding box.
 
-    ``origin`` is the rendered pixmap's (x, y), in scaled device pixels. It is
-    important for cropped renders. ``scale`` is the actual render matrix scale,
-    not rounded pixmap width divided by page width.
+    ``origin`` is the rendered pixmap's ``(pix.x, pix.y)`` in scaled device pixels.
+    ``scale`` is the actual ``pymupdf.Matrix(scale, scale)`` factor used during render.
+    Inverse projection uses ``page.derotation_matrix`` (matching ``rotation`` when
+    explicitly supplied) so ``rotation=0/90/180/270`` pages map accurately to
+    PyMuPDF's native unrotated coordinate system (``get_text('words')`` / ``draw_rect``).
     """
     import numpy as np
 
@@ -67,11 +155,21 @@ def pixel_box_to_pdf(
     points = np.asarray(box, dtype=float)
     if points.shape == (4,):
         x0, y0, x1, y1 = points
+        if not np.isfinite(points).all() or x1 <= x0 or y1 <= y0:
+            raise ValueError("OCR box must be a finite non-empty rectangle")
         points = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
     if points.shape != (4, 2) or not np.isfinite(points).all():
         raise ValueError("OCR box must be a finite rectangle or quadrilateral")
+    if rendered_size is not None:
+        rw, rh = int(rendered_size[0]), int(rendered_size[1])
+        if rw > 0 and rh > 0:
+            px_min, py_min = float(points[:, 0].min()), float(points[:, 1].min())
+            px_max, py_max = float(points[:, 0].max()), float(points[:, 1].max())
+            if px_max <= 0.0 or py_max <= 0.0 or px_min >= float(rw) or py_min >= float(rh):
+                raise ValueError("OCR box is outside the rendered page image")
+    _, derot_mat, unrotated_bounds = _matrices_for_page(page, rotation=rotation)
     transformed = [
-        pymupdf.Point((x + origin[0]) / scale, (y + origin[1]) / scale) * page.derotation_matrix
+        pymupdf.Point((x + origin[0]) / scale, (y + origin[1]) / scale) * derot_mat
         for x, y in points
     ]
     rect = pymupdf.Rect(
@@ -80,10 +178,56 @@ def pixel_box_to_pdf(
         max(p.x for p in transformed),
         max(p.y for p in transformed),
     )
-    rect &= page.rect * page.derotation_matrix
+    rect &= unrotated_bounds
     if rect.is_empty or rect.is_infinite:
         raise ValueError("OCR box is outside the PDF page or has zero area")
     return [float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)]
+
+
+def pdf_box_to_pixel(
+    box: Any,
+    page: pymupdf.Page,
+    scale: float,
+    origin: tuple[float, float] = (0, 0),
+    *,
+    rotation: int | None = None,
+    rendered_size: tuple[int, int] | None = None,
+) -> list[float]:
+    """Forward-project an unrotated PDF bounding box onto upright rendered image pixels."""
+    import numpy as np
+
+    if not isfinite(scale) or scale <= 0:
+        raise ValueError("OCR render scale must be positive and finite")
+    arr = np.asarray(box, dtype=float)
+    if arr.shape != (4,) or not np.isfinite(arr).all():
+        raise ValueError("PDF box must be 4 finite numbers [x0, y0, x1, y1]")
+    x0, y0, x1, y1 = (float(v) for v in arr)
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError("PDF box must have positive area")
+    rot_mat, _, unrotated_bounds = _matrices_for_page(page, rotation=rotation)
+    clipped = pymupdf.Rect(x0, y0, x1, y1) & unrotated_bounds
+    if clipped.is_empty or clipped.is_infinite:
+        raise ValueError("PDF box is outside the PDF page or has zero area")
+    corners = [
+        pymupdf.Point(clipped.x0, clipped.y0) * rot_mat,
+        pymupdf.Point(clipped.x1, clipped.y0) * rot_mat,
+        pymupdf.Point(clipped.x1, clipped.y1) * rot_mat,
+        pymupdf.Point(clipped.x0, clipped.y1) * rot_mat,
+    ]
+    px0 = min(p.x for p in corners) * scale - origin[0]
+    py0 = min(p.y for p in corners) * scale - origin[1]
+    px1 = max(p.x for p in corners) * scale - origin[0]
+    py1 = max(p.y for p in corners) * scale - origin[1]
+    if rendered_size is not None:
+        rw, rh = int(rendered_size[0]), int(rendered_size[1])
+        if rw > 0 and rh > 0:
+            px0 = max(0.0, min(px0, float(rw)))
+            py0 = max(0.0, min(py0, float(rh)))
+            px1 = max(0.0, min(px1, float(rw)))
+            py1 = max(0.0, min(py1, float(rh)))
+    if px1 <= px0 or py1 <= py0:
+        raise ValueError("Projected pixel box is empty")
+    return [float(px0), float(py0), float(px1), float(py1)]
 
 
 def _local_model(path: str | Path | None, label: str) -> Path:
@@ -239,15 +383,9 @@ class VietOCRBackend:
         return results
 
     def extract(self, page: pymupdf.Page, dpi: int = 300) -> OCRResult:
-        # PDF /Rotate is display metadata; a line recognizer needs upright crops.
-        # The temporary change is in memory only, and all stored boxes remain
-        # unrotated PDF coordinates. Restore it even if a model raises an error.
-        rotation = page.rotation
-        try:
-            page.set_rotation(0)
-            return self._extract_upright(page, dpi)
-        finally:
-            page.set_rotation(rotation)
+        # Keep page.rotation intact so PyMuPDF renders the natural upright image,
+        # while pixel_box_to_pdf projects detected quads back via derotation_matrix.
+        return self._extract_upright(page, dpi)
 
     def _extract_upright(self, page: pymupdf.Page, dpi: int) -> OCRResult:
         import numpy as np
@@ -264,7 +402,9 @@ class VietOCRBackend:
             from PIL import Image
         except ImportError as exc:
             raise OCREngineUnavailable("OCR thử nghiệm cần Pillow và OpenCV.") from exc
+        rotation = int(page.rotation) % 360
         pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB)
+        rendered_size = (pix.width, pix.height)
         rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
         # RapidOCR's ndarray input contract is OpenCV BGR, whereas VietOCR uses PIL RGB.
         try:
@@ -283,7 +423,14 @@ class VietOCRBackend:
                     raise ValueError("invalid detector quadrilateral")
                 quad[:, 0] = np.clip(quad[:, 0], 0, pix.width - 1)
                 quad[:, 1] = np.clip(quad[:, 1], 0, pix.height - 1)
-                pdf_box = pixel_box_to_pdf(quad, page, scale, (pix.x, pix.y))
+                pdf_box = pixel_box_to_pdf(
+                    quad,
+                    page,
+                    scale,
+                    (pix.x, pix.y),
+                    rotation=rotation,
+                    rendered_size=rendered_size,
+                )
                 width = round(
                     max(np.linalg.norm(quad[0] - quad[1]), np.linalg.norm(quad[2] - quad[3]))
                 )
