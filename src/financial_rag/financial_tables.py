@@ -26,6 +26,7 @@ METRICS_TT99 = {
         "24": "Chi phí lãi vay",
         "25": "Chi phí bán hàng",
         "26": "Chi phí quản lý doanh nghiệp",
+        "27": "Phần lãi hoặc lỗ trong công ty liên doanh, liên kết",
         "30": "Lợi nhuận thuần từ hoạt động kinh doanh",
         "31": "Thu nhập khác",
         "32": "Chi phí khác",
@@ -77,6 +78,7 @@ METRICS_TT200 = {
         "21": "Doanh thu hoạt động tài chính",
         "22": "Chi phí tài chính",
         "23": "Chi phí lãi vay",
+        "24": "Phần lãi hoặc lỗ trong công ty liên doanh, liên kết",
         "25": "Chi phí bán hàng",
         "26": "Chi phí quản lý doanh nghiệp",
         "30": "Lợi nhuận thuần từ hoạt động kinh doanh",
@@ -125,6 +127,7 @@ CANONICAL_CODES: dict[str, dict[str, tuple[str, str]]] = {
     "financial_income": {"tt99": ("income", "22"), "tt200": ("income", "21")},
     "financial_expenses": {"tt99": ("income", "23"), "tt200": ("income", "22")},
     "interest_expenses": {"tt99": ("income", "24"), "tt200": ("income", "23")},
+    "jv_associate_profit": {"tt99": ("income", "27"), "tt200": ("income", "24")},
 }
 
 _CANONICAL_BY_STD_CODE: dict[str, dict[tuple[str, str], str]] = {
@@ -149,6 +152,10 @@ _CANONICAL_METRIC_NAME_ALIASES: dict[str, str] = {
     "financial expenses": "financial_expenses",
     "chi phi lai vay": "interest_expenses",
     "interest expenses": "interest_expenses",
+    "phan lai hoac lo trong cong ty lien doanh lien ket": "jv_associate_profit",
+    "phan lai lo trong cong ty lien doanh lien ket": "jv_associate_profit",
+    "cong ty lien doanh lien ket": "jv_associate_profit",
+    "share of profit or loss of associates": "jv_associate_profit",
 }
 
 
@@ -188,12 +195,15 @@ def canonical_metric_key(
             ("income", "22"),
             ("income", "23"),
             ("income", "24"),
+            ("income", "27"),
         }:
             return f"{statement}:{metric_code}"
         if (statement, str(metric_code)) == ("balance", "280"):
             return "total_assets"
         if (statement, str(metric_code)) == ("income", "24"):
             return "interest_expenses"
+        if (statement, str(metric_code)) == ("income", "27"):
+            return "jv_associate_profit"
     if metric_name:
         folded_name = re.sub(r"\s+", " ", fold(metric_name)).strip()
         for alias, key in _CANONICAL_METRIC_NAME_ALIASES.items():
@@ -753,7 +763,7 @@ def _detect_year_headers(page: PageContent) -> list[tuple[list, date]]:
     return chosen if c1 - c0 >= page.width * 0.08 else []
 
 
-_MARKER_CODES = {"21", "22", "23", "24", "270", "280"}
+_MARKER_CODES = {"21", "22", "23", "24", "27", "270", "280"}
 
 
 def _evaluate_code_label_signal(
@@ -803,10 +813,21 @@ def _evaluate_code_label_signal(
             for tok in ("chi phi tai chinh", "financial expense", "finance cost")
         ):
             tt99 += 2
+    elif code == "24" and kind in {"income", None}:
+        if "lai vay" in label_text or "interest" in label_text:
+            tt99 += 2
+        elif any(
+            tok in label_text
+            for tok in ("lien doanh", "lien ket", "associate", "joint venture")
+        ):
+            tt200 += 2
     elif (
-        code == "24"
+        code == "27"
         and kind in {"income", None}
-        and ("lai vay" in label_text or "interest" in label_text)
+        and any(
+            tok in label_text
+            for tok in ("lien doanh", "lien ket", "associate", "joint venture")
+        )
     ):
         tt99 += 2
     return tt99, tt200

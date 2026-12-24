@@ -89,7 +89,7 @@ RULES_TT99 = {
     "income": [
         ("10", {"01": 1, "02": -1}),
         ("20", {"10": 1, "11": -1}),
-        ("30", {"20": 1, "21": 1, "22": 1, "23": -1, "25": -1, "26": -1}),
+        ("30", {"20": 1, "21": 1, "22": 1, "23": -1, "25": -1, "26": -1, "27": 1}),
         ("40", {"31": 1, "32": -1}),
         ("50", {"30": 1, "40": 1}),
         ("60", {"50": 1, "51": -1, "52": -1}),
@@ -107,7 +107,7 @@ RULES_TT200 = {
     "income": [
         ("10", {"01": 1, "02": -1}),
         ("20", {"10": 1, "11": -1}),
-        ("30", {"20": 1, "21": 1, "22": -1, "25": -1, "26": -1}),
+        ("30", {"20": 1, "21": 1, "22": -1, "24": 1, "25": -1, "26": -1}),
         ("40", {"31": 1, "32": -1}),
         ("50", {"30": 1, "40": 1}),
         ("60", {"50": 1, "51": -1, "52": -1}),
@@ -119,6 +119,32 @@ RULES_TT200 = {
         ("270", {"440": 1}),
     ],
     "cashflow": [("50", {"20": 1, "30": 1, "40": 1}), ("70", {"50": 1, "60": 1, "61": 1})],
+}
+
+_OPTIONAL_TERM_NOTES: dict[tuple[str, str, str], str] = {
+    ("tt99", "income", "02"): "mã 02 (Các khoản giảm trừ doanh thu)",
+    ("tt200", "income", "02"): "mã 02 (Các khoản giảm trừ doanh thu)",
+    ("tt99", "income", "21"): "mã 21 (Lãi/lỗ bán, thanh lý BĐSĐT)",
+    ("tt99", "income", "27"): "mã 27 (Lãi/lỗ công ty liên doanh, liên kết)",
+    ("tt200", "income", "24"): "mã 24 (Lãi/lỗ công ty liên doanh, liên kết)",
+    ("tt99", "income", "31"): "mã 31 (Thu nhập khác)",
+    ("tt200", "income", "31"): "mã 31 (Thu nhập khác)",
+    ("tt99", "income", "32"): "mã 32 (Chi phí khác)",
+    ("tt200", "income", "32"): "mã 32 (Chi phí khác)",
+    ("tt99", "income", "51"): "mã 51 (Thuế TNDN hiện hành)",
+    ("tt200", "income", "51"): "mã 51 (Thuế TNDN hiện hành)",
+    ("tt99", "income", "52"): "mã 52 (Thuế TNDN hoãn lại)",
+    ("tt200", "income", "52"): "mã 52 (Thuế TNDN hoãn lại)",
+    ("tt99", "cashflow", "61"): "mã 61 (Ảnh hưởng thay đổi tỷ giá)",
+    ("tt200", "cashflow", "61"): "mã 61 (Ảnh hưởng thay đổi tỷ giá)",
+}
+
+_OPTIONAL_TERMS_BY_RULE: dict[tuple[str, str], tuple[str, ...]] = {
+    ("income", "10"): ("02",),
+    ("income", "30"): ("21", "27", "24"),
+    ("income", "40"): ("31", "32"),
+    ("income", "60"): ("51", "52"),
+    ("cashflow", "70"): ("61",),
 }
 
 RULES = RULES_TT99
@@ -161,9 +187,16 @@ def check_facts(facts, accounting_standard: str | None = None):
         for target, terms in ruleset.get(statement, []):
             active_terms = dict(terms)
             omitted_optional: list[str] = []
-            if doc_std == "tt99" and statement == "income" and target == "30" and "21" not in candidates:
-                active_terms.pop("21", None)
-                omitted_optional.append("21")
+            for opt_code in _OPTIONAL_TERMS_BY_RULE.get((statement, target), ()):
+                if (
+                    opt_code in active_terms
+                    and (doc_std, statement, opt_code) in _OPTIONAL_TERM_NOTES
+                    and opt_code not in candidates
+                    and len(active_terms) > 1
+                ):
+                    active_terms.pop(opt_code, None)
+                    omitted_optional.append(opt_code)
+            omitted_optional.sort()
             codes = [target, *active_terms]
             missing = [code for code in codes if code not in mapping]
             item = {
@@ -176,9 +209,14 @@ def check_facts(facts, accounting_standard: str | None = None):
             }
             if omitted_optional:
                 item["omitted_optional_codes"] = omitted_optional
+                labels = [
+                    _OPTIONAL_TERM_NOTES[(doc_std, statement, opt_code)]
+                    for opt_code in omitted_optional
+                ]
                 item["note"] = (
-                    "Bảng không có mã 21 (Lãi/lỗ bán, thanh lý BĐSĐT); "
-                    "đối chiếu theo các chỉ tiêu hiện diện."
+                    "Bảng không có "
+                    + ", ".join(labels)
+                    + "; đối chiếu theo các chỉ tiêu hiện diện."
                 )
             if missing:
                 ambiguous = [code for code in missing if code in candidates]

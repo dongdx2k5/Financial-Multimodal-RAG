@@ -416,7 +416,7 @@ def test_tt99_income_rule_with_and_without_code_21(tmp_path: Path, include_code_
         )
         assert ans_21.answer_status == "answered" and "15.000 VND" in ans_21.answer
     else:
-        assert all(c.get("omitted_optional_codes") == ["21"] for c in income_30)
+        assert all("21" in (c.get("omitted_optional_codes") or []) for c in income_30)
         assert all("+1*21" not in c["formula"] for c in income_30)
 
     # Balance code 270 in TT99 is "Tài sản dài hạn khác" (50.000), NOT Total Assets (280 = 1.250.000)
@@ -507,3 +507,112 @@ def test_cross_standard_compare_tt200_2025_and_tt99_2026(tmp_path: Path, monkeyp
             },
         )
         assert res_bad.status_code == 422
+
+
+def _make_fact(
+    fid: str,
+    stmt: str,
+    code: str,
+    value: float,
+    *,
+    std: str = "tt99",
+    period_label: str = "2026-H1",
+    period_kind: str = "half_year",
+    scope: str = "consolidated",
+):
+    from financial_rag.models import FinancialFact
+
+    return FinancialFact(
+        id=fid,
+        metric=f"Metric {code}",
+        value=value,
+        raw_value=str(value),
+        unit="VND",
+        period=2026,
+        period_label=period_label,
+        period_kind=period_kind,
+        scope=scope,
+        metric_code=code,
+        statement=stmt,
+        chunk_id="c1",
+        source="report.pdf",
+        page=10,
+        confidence=0.9,
+        document_id="doc1",
+        accounting_standard=std,
+    )
+
+
+def test_jv_associate_code_27_tt99_and_24_tt200_and_optional_empty_codes():
+    from financial_rag.financial_tables import (
+        _evaluate_code_label_signal,
+        resolve_code_for_standard,
+    )
+    from financial_rag.quality import check_facts
+
+    # Cross-standard mapping 27 (TT99) <-> 24 (TT200)
+    assert resolve_code_for_standard("income", "27", "tt200", source_standard="tt99") == ("income", "24")
+    assert resolve_code_for_standard("income", "24", "tt99", source_standard="tt200") == ("income", "27")
+
+    # Label signal disambiguation for code 24 and 27
+    assert _evaluate_code_label_signal("income", "24", "phan lai lo trong cong ty lien doanh lien ket") == (0, 2)
+    assert _evaluate_code_label_signal("income", "24", "chi phi lai vay") == (2, 0)
+    assert _evaluate_code_label_signal("income", "27", "phan lai hoac lo trong cong ty lien doanh lien ket") == (2, 0)
+
+    # TT99 consolidated income statement with code 27 (omitting optional code 21) -> PASS & consistent
+    tt99_facts = [
+        _make_fact("f20", "income", "20", 1000, std="tt99"),
+        _make_fact("f22", "income", "22", 200, std="tt99"),
+        _make_fact("f23", "income", "23", 150, std="tt99"),
+        _make_fact("f25", "income", "25", 300, std="tt99"),
+        _make_fact("f26", "income", "26", 250, std="tt99"),
+        _make_fact("f27", "income", "27", -50, std="tt99"),
+        _make_fact("f30", "income", "30", 450, std="tt99"),  # 1000+200-150-300-250+(-50) = 450
+    ]
+    checks_99 = check_facts(tt99_facts, accounting_standard="tt99")
+    c30 = next(c for c in checks_99 if c["target_code"] == "30")
+    assert c30["status"] == "pass"
+    assert c30["omitted_optional_codes"] == ["21"]
+    assert all(f.quality == "consistent" for f in tt99_facts)
+
+    # TT200 consolidated income statement with code 24 -> PASS & consistent
+    tt200_facts = [
+        _make_fact("g20", "income", "20", 1000, std="tt200"),
+        _make_fact("g21", "income", "21", 200, std="tt200"),
+        _make_fact("g22", "income", "22", 150, std="tt200"),
+        _make_fact("g24", "income", "24", 80, std="tt200"),
+        _make_fact("g25", "income", "25", 300, std="tt200"),
+        _make_fact("g26", "income", "26", 250, std="tt200"),
+        _make_fact("g30", "income", "30", 580, std="tt200"),  # 1000+200-150+80-300-250 = 580
+    ]
+    checks_200 = check_facts(tt200_facts, accounting_standard="tt200")
+    g30 = next(c for c in checks_200 if c["target_code"] == "30")
+    assert g30["status"] == "pass"
+    assert all(f.quality == "consistent" for f in tt200_facts)
+
+    # Optional empty codes: 02 (in 10), 31 (in 40), 52 (in 60), 61 (in cashflow 70)
+    opt_facts = [
+        _make_fact("i01", "income", "01", 500, std="tt99"),
+        _make_fact("i10", "income", "10", 500, std="tt99"),
+        _make_fact("i32", "income", "32", 40, std="tt99"),
+        _make_fact("i40", "income", "40", -40, std="tt99"),
+        _make_fact("i50", "income", "50", 200, std="tt99"),
+        _make_fact("i51", "income", "51", 40, std="tt99"),
+        _make_fact("i60", "income", "60", 160, std="tt99"),
+        _make_fact("cf50", "cashflow", "50", 100, std="tt99"),
+        _make_fact("cf60", "cashflow", "60", 50, std="tt99"),
+        _make_fact("cf70", "cashflow", "70", 150, std="tt99"),
+    ]
+    opt_checks = {(c["statement"], c["target_code"]): c for c in check_facts(opt_facts, accounting_standard="tt99")}
+    assert opt_checks[("income", "10")]["status"] == "pass"
+    assert opt_checks[("income", "10")]["omitted_optional_codes"] == ["02"]
+    assert opt_checks[("income", "40")]["status"] == "pass"
+    assert opt_checks[("income", "40")]["omitted_optional_codes"] == ["31"]
+    assert opt_checks[("income", "60")]["status"] == "pass"
+    assert opt_checks[("income", "60")]["omitted_optional_codes"] == ["52"]
+    assert opt_checks[("cashflow", "70")]["status"] == "pass"
+    assert opt_checks[("cashflow", "70")]["omitted_optional_codes"] == ["61"]
+
+    # Missing BOTH 31 and 32 must stay incomplete (do not omit all terms of rule 40)
+    incomp_checks = check_facts([_make_fact("only40", "income", "40", 0, std="tt99")], accounting_standard="tt99")
+    assert incomp_checks[0]["status"] == "incomplete"

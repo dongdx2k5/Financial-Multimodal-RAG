@@ -1725,7 +1725,11 @@ class FinancialRAGService:
             )
             try:
                 synth_answer, model_name, elapsed = colab_client.synthesize(
-                    self.settings, reduce_question, evidence_text
+                    self.settings,
+                    reduce_question,
+                    evidence_text,
+                    mode="multi_doc_reduce",
+                    max_new_tokens=1024,
                 )
                 _ = colab_client.consume_last_synthesize_contract()
                 _ = colab_client.consume_last_pot_result()
@@ -1745,7 +1749,11 @@ class FinancialRAGService:
                         "(Chỉ giữ thông tin có trong Bằng chứng, chép NGUYÊN VĂN số liệu và gắn [1], [2]... ở cuối mỗi dòng.)"
                     )
                     retry_answer, retry_model, retry_elapsed = colab_client.synthesize(
-                        self.settings, repair_q, evidence_text
+                        self.settings,
+                        repair_q,
+                        evidence_text,
+                        mode="multi_doc_reduce",
+                        max_new_tokens=1024,
                     )
                     _ = colab_client.consume_last_synthesize_contract()
                     _ = colab_client.consume_last_pot_result()

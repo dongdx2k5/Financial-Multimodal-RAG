@@ -273,8 +273,8 @@ def test_all_qualitative_map_reduce_local_and_llm(tmp_path, monkeypatch, caplog)
 
     synth_calls = []
 
-    def fake_synthesize(_settings, q, evidence_text):
-        synth_calls.append((q, evidence_text))
+    def fake_synthesize(_settings, q, evidence_text, **kwargs):
+        synth_calls.append((q, evidence_text, kwargs))
         # Return concise synthesis referencing exact [1]..[4] citations (no invented numbers)
         return (
             (
@@ -292,10 +292,41 @@ def test_all_qualitative_map_reduce_local_and_llm(tmp_path, monkeypatch, caplog)
     llm_res = svc.ask("So sánh ý kiến kiểm toán của các doanh nghiệp", use_llm=True)
     # Crucial: single-shot Reduce (NOT 5 per-doc LLM calls!)
     assert len(synth_calls) == 1
+    assert synth_calls[0][2].get("mode") == "multi_doc_reduce"
+    assert synth_calls[0][2].get("max_new_tokens") == 1024
     assert llm_res.mode == "llm"
     assert llm_res.answer_status == "answered"
     assert llm_res.reason_code == "all_companies_map_reduce_llm"
     assert "Đã quét 5 doanh nghiệp: AAA, BBB, CCC, DDD, EEE" in llm_res.answer
+
+
+def test_colab_server_synthesize_switches_prompt_and_tokens_for_multi_doc_reduce(monkeypatch):
+    import sys
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import colab_gpu_server as server
+
+    captured = []
+
+    def fake_run_qa_llm(messages, *, max_new_tokens=512):
+        captured.append((messages[0]["content"], max_new_tokens))
+        return '{"sufficient": true, "answer": "OK [1].", "missing_info": [], "citations": [1]}', "mock"
+
+    monkeypatch.setattr(server, "_run_qa_llm", fake_run_qa_llm)
+
+    server.synthesize(server.SynthesizeRequest(question="Doanh thu?", evidence="[1] Trang 1: 100"))
+    server.synthesize(
+        server.SynthesizeRequest(
+            question="So sánh ý kiến kiểm toán của các doanh nghiệp",
+            evidence="[1] AAA: chấp nhận toàn phần",
+            mode="multi_doc_reduce",
+            max_new_tokens=1024,
+        )
+    )
+    assert captured[0] == (server._SYNTHESIZE_SYSTEM_PROMPT, 512)
+    assert captured[1] == (server._MULTI_DOC_REDUCE_SYSTEM_PROMPT, 1024)
 
 
 def test_all_qualitative_headcount_map_reduce(tmp_path, caplog):

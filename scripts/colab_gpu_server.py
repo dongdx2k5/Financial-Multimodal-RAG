@@ -143,6 +143,8 @@ def verify_auth(authorization: str | None = Header(default=None)):
 class SynthesizeRequest(BaseModel):
     question: str
     evidence: str
+    mode: str = "single"
+    max_new_tokens: int | None = None
 
 
 class IntentRequest(BaseModel):
@@ -1026,6 +1028,23 @@ _SYNTHESIZE_SYSTEM_PROMPT = (
     '["Thuyết minh giải trình nguyên nhân biến động"].'
 )
 
+_MULTI_DOC_REDUCE_SYSTEM_PROMPT = (
+    "Bạn là chuyên gia tổng hợp và đối chiếu Báo cáo Tài chính ĐA DOANH NGHIỆP có kiểm chứng nguồn.\n"
+    "Hãy đọc kỹ Câu hỏi và Bằng chứng gồm nhiều doanh nghiệp đã gắn mã [1], [2]... kèm mã CK và trang PDF, "
+    "rồi trả về DUY NHẤT một JSON object hợp lệ theo cấu trúc:\n"
+    '{"sufficient": bool, "answer": str, "missing_info": [str], "citations": [int]}\n'
+    "QUY TẮC BẮT BUỘC:\n"
+    '1) CHỈ đặt "sufficient": false khi KHÔNG có doanh nghiệp nào có bằng chứng liên quan. '
+    'Nếu có ít nhất 1 doanh nghiệp có dữ liệu -> BẮT BUỘC đặt "sufficient": true.\n'
+    "2) Trình bày danh sách hoặc bảng đối chiếu súc tích cho TẤT CẢ doanh nghiệp đã quét "
+    "(mỗi doanh nghiệp 1 dòng; KHÔNG giới hạn 2-4 dòng khi đối chiếu 5-13 công ty).\n"
+    "3) Chép NGUYÊN VĂN mọi con số và đơn vị từ Bằng chứng và gắn mã trích dẫn [1], [2]... ở cuối mỗi dòng có nguồn. "
+    "KHÔNG tự tính nhẩm, KHÔNG làm tròn, KHÔNG dùng [Trang X].\n"
+    "4) Với doanh nghiệp KHÔNG có bằng chứng tương ứng, BẮT BUỘC ghi rõ "
+    "'Không công bố / Chưa tìm thấy trong báo cáo' (liệt kê tên các mã CK thiếu vào missing_info nếu muốn); "
+    "TUYỆT ĐỐI KHÔNG bịa số liệu hoặc suy diễn."
+)
+
 _POT_SYSTEM_PROMPT = (
     "Bạn là bộ phân tích Báo cáo Tài chính theo kiến trúc Program-of-Thought "
     "(tách biệt hoàn toàn trích xuất số liệu khỏi tính toán).\n"
@@ -1104,15 +1123,26 @@ def _extract_citation_ints(text: str) -> list[int]:
 @app.post("/v1/qa/synthesize", dependencies=[Depends(verify_auth)])
 def synthesize(req: SynthesizeRequest) -> dict[str, Any]:
     started = time.perf_counter()
+    is_multi_doc = (
+        req.mode == "multi_doc_reduce"
+        or "yêu cầu reduce đa doanh nghiệp" in req.question.lower()
+    )
+    system_prompt = _MULTI_DOC_REDUCE_SYSTEM_PROMPT if is_multi_doc else _SYNTHESIZE_SYSTEM_PROMPT
+    default_tokens = 1024 if is_multi_doc else 512
+    effective_tokens = (
+        max(128, min(int(req.max_new_tokens), 1536))
+        if req.max_new_tokens is not None
+        else default_tokens
+    )
     messages = [
-        {"role": "system", "content": _SYNTHESIZE_SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {
             "role": "user",
             "content": f"Câu hỏi: {req.question}\nBằng chứng:\n{req.evidence}",
         },
     ]
     with _GPU_LOCK:
-        raw_output, used_model = _run_qa_llm(messages, max_new_tokens=512)
+        raw_output, used_model = _run_qa_llm(messages, max_new_tokens=effective_tokens)
     elapsed = round(time.perf_counter() - started, 3)
 
     # 1. Check structured sufficiency JSON contract: {"sufficient", "answer", "missing_info", "citations"}

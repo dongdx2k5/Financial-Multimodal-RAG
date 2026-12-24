@@ -868,12 +868,24 @@ def _try_extract_json_contract(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
-def synthesize(settings, question: str, evidence_text: str) -> tuple[str, str | None, float | None]:
+def synthesize(
+    settings,
+    question: str,
+    evidence_text: str,
+    *,
+    mode: str = "single",
+    max_new_tokens: int | None = None,
+) -> tuple[str, str | None, float | None]:
     _pot_tls.last_result = None
     _pot_tls.last_contract = None
     remote_base(settings)
     if len(evidence_text) > 12000:
         raise ColabGPUError("Bằng chứng quá dài; giảm top_k hoặc hỏi cụ thể hơn.")
+    body: dict[str, Any] = {"question": question, "evidence": evidence_text}
+    if mode != "single":
+        body["mode"] = mode
+    if max_new_tokens is not None:
+        body["max_new_tokens"] = int(max_new_tokens)
     with _acquire_colab_slot(
         settings,
         busy_message="Colab GPU đang xử lý yêu cầu khác; đang trả bằng chứng gốc.",
@@ -881,7 +893,7 @@ def synthesize(settings, question: str, evidence_text: str) -> tuple[str, str | 
         payload = _post_json(
             settings,
             "/v1/qa/synthesize",
-            {"question": question, "evidence": evidence_text},
+            body,
         )
     model_name = payload.get("model")
     elapsed = (
