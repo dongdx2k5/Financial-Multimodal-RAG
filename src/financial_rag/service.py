@@ -1496,6 +1496,314 @@ class FinancialRAGService:
 
         return evidence, computed_lines, precomputed_numbers
 
+    @staticmethod
+    def _enrich_all_qualitative_query(question: str) -> str:
+        from .financial_tables import fold
+
+        qf = fold(question)
+        extras: list[str] = []
+        if any(t in qf for t in ("kiem toan", "y kien")):
+            extras.append(
+                "báo cáo kiểm toán soát xét ý kiến chấp nhận toàn phần ngoại trừ nhấn mạnh"
+            )
+        if any(t in qf for t in ("nhan su", "nhan vien", "lao dong")):
+            extras.append("số lượng nhân viên lao động cán bộ nhân sự cuối kỳ đầu kỳ")
+        if any(t in qf for t in ("no xau", "kho doi", "du phong")):
+            extras.append("nợ xấu phải thu khó đòi dự phòng phải thu ngắn hạn dài hạn")
+        if any(t in qf for t in ("su kien sau", "sau ngay ket thuc")):
+            extras.append("sự kiện phát sinh sau ngày kết thúc kỳ kế toán")
+        if not extras:
+            return question
+        return f"{question}\n{' '.join(extras)}"
+
+    def _ask_all_companies_qualitative(
+        self,
+        question: str,
+        targets: list[dict[str, Any]],
+        *,
+        effective_use_llm: bool,
+        explicit_use_llm: bool,
+        warnings: list[str],
+        lexical_label: str,
+        graph_label: str,
+    ) -> AskResponse:
+        """Branch 2 (ALL_MAP_REDUCE_QUALITATIVE): local per-doc Map + single-shot Reduce."""
+        from . import colab_client
+        from .answers import ALL_MISSING_LABEL
+        from .financial_tables import fold
+
+        search_query = self._enrich_all_qualitative_query(question)
+        # Meaningful tokens used to reject unrelated noise chunks during per-doc Map.
+        q_norm_toks = {
+            tok
+            for tok in re.findall(r"[a-z0-9]+", fold(search_query))
+            if len(tok) >= 2 and tok not in _QUERY_STOPWORDS and not tok.isdigit()
+        }
+        generic_all_toks = {
+            "doanh", "nghiep", "cong", "ty", "bao", "cao", "cac", "trong", "giua",
+            "tat", "ca", "toan", "bo", "so", "sanh", "xep", "hang", "top", "bottom",
+            "thong", "ke", "tong", "hop", "liet", "doi", "chieu", "nhung", "nao",
+            "nhat", "thap", "lon", "nho", "nam", "quy", "ky", "sau", "nguoi",
+            "hoat", "dong", "tinh", "hinh", "luong", "ngay", "cuoi", "dau", "tai",
+            "ban", "cho", "den", "cua", "voi", "muc", "chi", "tieu", "kinh", "thu",
+            "phan", "can", "nhu", "the", "khac", "tu", "va", "co",
+        }
+        q_signal_toks = q_norm_toks - generic_all_toks or q_norm_toks
+
+        precomputed_vec: list[float] | None = None
+        if (
+            self.settings.colab_embeddings_enabled
+            and self.settings.colab_gpu_url
+            and (self.retriever.embeddings or hasattr(self.store, "search_embeddings"))
+        ):
+            try:
+                q_vecs = colab_client.embed_texts(self.settings, [search_query])
+                if q_vecs:
+                    precomputed_vec = q_vecs[0]
+            except colab_client.ColabGPUError:
+                precomputed_vec = None
+
+        per_doc_chars = max(320, min(750, 10200 // max(len(targets), 1)))
+        all_evidence: list[Evidence] = []
+        map_records: list[dict[str, Any]] = []
+
+        # Map phase: retrieve top_k=2 strictly inside each document_id (no per-doc LLM calls).
+        with self.lock:
+            for target in targets:
+                doc_id = target["document_id"]
+                ticker = target["ticker"]
+                hits = self.retriever.search(
+                    search_query,
+                    2,
+                    doc_id,
+                    enable_dense=precomputed_vec is not None,
+                    dense_query_vector=precomputed_vec,
+                    enable_rerank=False,
+                    enable_graph_expand=False,
+                )
+                relevant: list[Evidence] = []
+                for ev in hits:
+                    ev_toks = set(re.findall(r"[a-z0-9]+", fold(ev.text)))
+                    overlap = len(q_signal_toks & ev_toks)
+                    if precomputed_vec is not None:
+                        ok = float(ev.score) >= 0.12 or overlap >= 1
+                    else:
+                        ok = float(ev.score) >= 0.05 and overlap >= 1
+                    if ok:
+                        relevant.append(ev)
+
+                if not relevant:
+                    map_records.append(
+                        {
+                            "ticker": ticker,
+                            "document_id": doc_id,
+                            "found": False,
+                            "citations": [],
+                            "pages": [],
+                            "excerpt": ALL_MISSING_LABEL,
+                        }
+                    )
+                    continue
+
+                citations: list[int] = []
+                pages: list[int] = []
+                excerpts: list[str] = []
+                remaining = per_doc_chars
+                for ev in relevant:
+                    if remaining < 120 and excerpts:
+                        break
+                    focused = _focus_evidence_text(
+                        search_query, ev.text, max_chars=min(remaining, per_doc_chars)
+                    )
+                    if not focused:
+                        continue
+                    cite_idx = len(all_evidence) + 1
+                    all_evidence.append(ev)
+                    citations.append(cite_idx)
+                    pages.append(ev.page)
+                    excerpts.append(focused)
+                    remaining -= len(focused)
+
+                if not excerpts:
+                    map_records.append(
+                        {
+                            "ticker": ticker,
+                            "document_id": doc_id,
+                            "found": False,
+                            "citations": [],
+                            "pages": [],
+                            "excerpt": ALL_MISSING_LABEL,
+                        }
+                    )
+                    continue
+
+                map_records.append(
+                    {
+                        "ticker": ticker,
+                        "document_id": doc_id,
+                        "found": True,
+                        "citations": citations,
+                        "pages": pages,
+                        "excerpt": " / ".join(excerpts),
+                    }
+                )
+
+        tickers_str = ", ".join(t["ticker"] for t in targets)
+        found_count = sum(1 for rec in map_records if rec["found"])
+        missing_count = len(map_records) - found_count
+        missing_tickers = [rec["ticker"] for rec in map_records if not rec["found"]]
+
+        logger.info(
+            "ALL QA [ALL_MAP_REDUCE_QUALITATIVE] scanned=%d (%s) found=%d missing=%d",
+            len(targets),
+            tickers_str,
+            found_count,
+            missing_count,
+        )
+
+        # Build deterministic local Reduce table (also used as fallback if LLM Reduce fails).
+        summary_line = (
+            f"Đã quét {len(targets)} doanh nghiệp: {tickers_str} "
+            f"(Tìm thấy: {found_count} | Không công bố / Chưa tìm thấy: {missing_count})."
+        )
+        local_lines: list[str] = [
+            f"Tổng hợp đối chiếu qua {len(targets)} doanh nghiệp (Map-Reduce cục bộ):",
+            summary_line,
+            "",
+            "| Mã CK | Thông tin trích xuất từ báo cáo | Nguồn |",
+            "|---|---|---|",
+        ]
+        for rec in map_records:
+            if rec["found"]:
+                snippet = re.sub(r"\s+", " ", rec["excerpt"]).strip().replace("|", "\\|")
+                if len(snippet) > 360:
+                    snippet = _truncate_clean_boundary(snippet, 360) + "…"
+                cite_tags = " ".join(f"[{c}]" for c in rec["citations"])
+                page_tags = ", ".join(f"Tr.{p}" for p in dict.fromkeys(rec["pages"]))
+                local_lines.append(f"| {rec['ticker']} | {snippet} | {cite_tags} {page_tags} |")
+            else:
+                local_lines.append(f"| {rec['ticker']} | {ALL_MISSING_LABEL} | - |")
+        local_table = "\n".join(local_lines)
+
+        if any(ev.extraction_method == "ocr" for ev in all_evidence):
+            warnings.append("Đoạn trích lấy từ OCR; hãy đối chiếu chữ và số với trang PDF gốc.")
+
+        base_steps = [
+            f"Nhánh thực thi: ALL_MAP_REDUCE_QUALITATIVE (Map: top_k=2/báo cáo bằng TF-IDF + {lexical_label} + {graph_label}).",
+            f"Đã quét {len(targets)} doanh nghiệp: {tickers_str} (tìm thấy: {found_count}, thiếu: {missing_count}).",
+        ]
+
+        if effective_use_llm and self.settings.colab_gpu_url and found_count > 0:
+            ev_blocks: list[str] = []
+            ticker_by_cite: dict[int, str] = {}
+            for rec in map_records:
+                for cite_idx in rec["citations"]:
+                    ticker_by_cite[cite_idx] = rec["ticker"]
+            for idx, ev in enumerate(all_evidence, 1):
+                t_tag = ticker_by_cite.get(idx, "")
+                focused = _focus_evidence_text(search_query, ev.text, max_chars=per_doc_chars)
+                ev_blocks.append(
+                    f"[{idx}] Mã CK: {t_tag} — Trang {ev.page}: [LOẠI: VĂN BẢN THUYẾT MINH]\n{focused}"
+                )
+            evidence_text = "\n\n".join(ev_blocks)
+            if len(evidence_text) > 11500:
+                evidence_text = _truncate_clean_boundary(evidence_text, 11500)
+
+            missing_note = (
+                f" Các doanh nghiệp không tìm thấy bằng chứng (BẮT BUỘC ghi '{ALL_MISSING_LABEL}'): "
+                + ", ".join(missing_tickers)
+                + "."
+                if missing_tickers
+                else ""
+            )
+            reduce_question = (
+                f"{question}\n"
+                f"(Yêu cầu Reduce đa doanh nghiệp: trình bày bảng hoặc danh sách ngắn gọn cho TẤT CẢ "
+                f"{len(targets)} doanh nghiệp đã quét [{tickers_str}]. "
+                "Sao chép NGUYÊN VĂN mọi con số từ Bằng chứng và gắn mã [1], [2]... ở cuối mỗi dòng có nguồn."
+                f"{missing_note} Tuyệt đối không bịa số liệu hoặc suy diễn cho doanh nghiệp thiếu dữ liệu.)"
+            )
+            try:
+                synth_answer, model_name, elapsed = colab_client.synthesize(
+                    self.settings, reduce_question, evidence_text
+                )
+                _ = colab_client.consume_last_synthesize_contract()
+                _ = colab_client.consume_last_pot_result()
+                validation_err = colab_client.validate_output(
+                    synth_answer, all_evidence, question, allow_missing_rows=True
+                )
+                if (
+                    validation_err
+                    and synth_answer.strip()
+                    and (
+                        "thiếu trích dẫn hợp lệ" in validation_err
+                        or "nêu số không đối chiếu được" in validation_err
+                    )
+                ):
+                    repair_q = (
+                        f"{reduce_question}\n"
+                        "(Chỉ giữ thông tin có trong Bằng chứng, chép NGUYÊN VĂN số liệu và gắn [1], [2]... ở cuối mỗi dòng.)"
+                    )
+                    retry_answer, retry_model, retry_elapsed = colab_client.synthesize(
+                        self.settings, repair_q, evidence_text
+                    )
+                    _ = colab_client.consume_last_synthesize_contract()
+                    _ = colab_client.consume_last_pot_result()
+                    retry_err = colab_client.validate_output(
+                        retry_answer, all_evidence, question, allow_missing_rows=True
+                    )
+                    if retry_err is None:
+                        synth_answer = retry_answer
+                        model_name = retry_model or model_name
+                        elapsed = (elapsed or 0.0) + (retry_elapsed or 0.0)
+                        validation_err = None
+                    else:
+                        validation_err = retry_err
+                if validation_err is None:
+                    final_answer = (
+                        synth_answer
+                        if summary_line in synth_answer
+                        else f"{synth_answer.rstrip()}\n\n{summary_line}"
+                    )
+                    return AskResponse(
+                        answer=final_answer,
+                        evidence=all_evidence,
+                        mode="llm",
+                        warnings=warnings,
+                        llm_model=model_name,
+                        llm_elapsed_seconds=elapsed,
+                        answer_status="answered",
+                        reason_code="all_companies_map_reduce_llm",
+                        steps=[
+                            *base_steps,
+                            "Reduce: 1 lần gọi Colab GPU LLM tổng hợp bảng đối chiếu và hậu kiểm validate_output.",
+                        ],
+                    )
+                warnings.append(validation_err)
+            except colab_client.ColabGPUError as exc:
+                msg = str(exc)
+                if "bằng chứng gốc" in msg.lower():
+                    warnings.append(msg)
+                else:
+                    warnings.append(f"Colab GPU không khả dụng ({msg}); trả về bảng đối chiếu cục bộ.")
+        elif explicit_use_llm and not self.settings.colab_gpu_url:
+            warnings.append(
+                "Đã bỏ qua use_llm: chưa cấu hình COLAB_GPU_URL, hệ thống trả bảng trích đoạn Map-Reduce cục bộ."
+            )
+
+        return AskResponse(
+            answer=local_table,
+            evidence=all_evidence,
+            mode="evidence",
+            warnings=warnings,
+            answer_status="answered" if found_count > 0 else "insufficient_data",
+            reason_code="all_companies_map_reduce_local",
+            steps=[
+                *base_steps,
+                "Reduce cục bộ: lập bảng trích đoạn gốc theo từng mã CK kèm trang PDF (không gọi LLM rời từng công ty).",
+            ],
+        )
+
     def ask(
         self,
         question: str,
@@ -1530,13 +1838,17 @@ class FinancialRAGService:
         doc_scopes: set[str] = set()
         doc_years: set[int] = set()
         doc_period_labels: set[str] = set()
+        all_qual_targets: list[dict[str, Any]] | None = None
         with self.lock:
             from .answers import (
                 INTENTS,
+                all_companies_quantitative_answer,
                 answer_from_intent_payload,
+                collect_all_company_targets,
                 decimal_vi,
                 detect_multi_document_targets,
                 factual_answer,
+                is_all_companies_query,
                 matches_numeric_source,
                 multi_document_answer,
                 number,
@@ -1570,120 +1882,153 @@ class FinancialRAGService:
                 if len(document_ids) == 1 and not document_id:
                     document_id = document_ids[0]
             if not document_id and ((document_ids and len(document_ids) >= 2) or len(reports) > 1):
-                multi_targets = detect_multi_document_targets(
-                    self, question, explicit_doc_ids=document_ids
-                )
-                if multi_targets and len(multi_targets) >= 2:
-                    multi_res = multi_document_answer(self, question, multi_targets)
-                    if multi_res is not None:
-                        if explicit_use_llm:
-                            multi_res.warnings.append(
-                                "Đã bỏ qua use_llm: câu hỏi so sánh/chuỗi thời gian được giải bằng quy tắc và phép tính Decimal cục bộ."
-                            )
-                        return multi_res
-            resolved_doc_id, parsed_query, doc_err = resolve_target_document(
-                self, question, document_id
-            )
-            if doc_err is not None:
-                self._classify_missing_data_response(doc_err, "")
-                doc_err.warnings = [*warnings, *doc_err.warnings]
-                return doc_err
-            if not document_id and resolved_doc_id:
-                document_id = resolved_doc_id
-            if not document_id and len(reports) == 1:
-                document_id = next(iter(reports))
-            if not document_id and len(reports) > 1:
-                return AskResponse(
-                    answer="Hãy chọn một báo cáo để tránh trộn dữ liệu từ nhiều tài liệu.",
-                    evidence=[],
-                    mode="evidence",
-                    answer_status="needs_clarification",
-                    reason_code="document_required",
-                    warnings=warnings,
-                )
-            if document_id and document_id not in reports:
-                return AskResponse(
-                    answer="Không có nội dung đã lập chỉ mục cho báo cáo được chọn.",
-                    evidence=[],
-                    mode="evidence",
-                    answer_status="insufficient_evidence",
-                    reason_code="document_not_indexed",
-                    warnings=warnings,
-                )
-            avail_summary, doc_scopes, doc_years, doc_period_labels = (
-                self._summarize_document_availability(document_id)
-            )
-            exact = factual_answer(self, question, document_id)
-            if exact and not (
-                effective_use_llm
-                and self.settings.colab_gpu_url
-                and exact.mode == "evidence"
-                and "Nền âm" in exact.answer
-            ):
-                if explicit_use_llm:
-                    exact.warnings.append(
-                        "Đã bỏ qua use_llm: câu hỏi số liệu được giải bằng quy tắc, phép tính và trích dẫn cục bộ."
+                explicit_multi = bool(document_ids and len(document_ids) >= 2)
+                is_all_intent = is_all_companies_query(question)
+                if explicit_multi or is_all_intent:
+                    all_targets = collect_all_company_targets(
+                        self, question, explicit_doc_ids=document_ids
                     )
-                if exact.mode in {"structured", "calculation"}:
-                    exact.answer_status = "answered"
-                    exact.reason_code = (
-                        "supported_calculation" if exact.mode == "calculation" else "supported_fact"
+                    if len(all_targets) >= 3 or (is_all_intent and len(all_targets) >= 2):
+                        quant_res = all_companies_quantitative_answer(self, question, all_targets)
+                        if quant_res is not None:
+                            if explicit_use_llm:
+                                quant_res.warnings.append(
+                                    "Đã bỏ qua use_llm: câu hỏi xếp hạng/so sánh số liệu đa doanh nghiệp được giải bằng dữ kiện có cấu trúc và phép tính Decimal cục bộ."
+                                )
+                            return quant_res
+                        all_qual_targets = all_targets
+                if all_qual_targets is None:
+                    multi_targets = detect_multi_document_targets(
+                        self, question, explicit_doc_ids=document_ids
                     )
-                elif exact.answer_status == "evidence_only" and not self._classify_missing_data_response(
-                    exact, avail_summary
+                    if multi_targets and len(multi_targets) >= 2:
+                        multi_res = multi_document_answer(self, question, multi_targets)
+                        if multi_res is not None:
+                            if explicit_use_llm:
+                                multi_res.warnings.append(
+                                    "Đã bỏ qua use_llm: câu hỏi so sánh/chuỗi thời gian được giải bằng quy tắc và phép tính Decimal cục bộ."
+                                )
+                            return multi_res
+                        named_targets = collect_all_company_targets(
+                            self, question, explicit_doc_ids=multi_targets
+                        )
+                        if len(named_targets) >= 2:
+                            all_qual_targets = named_targets
+            if all_qual_targets is None:
+                resolved_doc_id, parsed_query, doc_err = resolve_target_document(
+                    self, question, document_id
+                )
+                if doc_err is not None:
+                    self._classify_missing_data_response(doc_err, "")
+                    doc_err.warnings = [*warnings, *doc_err.warnings]
+                    return doc_err
+                if not document_id and resolved_doc_id:
+                    document_id = resolved_doc_id
+                if not document_id and len(reports) == 1:
+                    document_id = next(iter(reports))
+                if not document_id and len(reports) > 1:
+                    return AskResponse(
+                        answer="Hãy chọn một báo cáo để tránh trộn dữ liệu từ nhiều tài liệu.",
+                        evidence=[],
+                        mode="evidence",
+                        answer_status="needs_clarification",
+                        reason_code="document_required",
+                        warnings=warnings,
+                    )
+                if document_id and document_id not in reports:
+                    return AskResponse(
+                        answer="Không có nội dung đã lập chỉ mục cho báo cáo được chọn.",
+                        evidence=[],
+                        mode="evidence",
+                        answer_status="insufficient_evidence",
+                        reason_code="document_not_indexed",
+                        warnings=warnings,
+                    )
+                avail_summary, doc_scopes, doc_years, doc_period_labels = (
+                    self._summarize_document_availability(document_id)
+                )
+                exact = factual_answer(self, question, document_id)
+                if exact and not (
+                    effective_use_llm
+                    and self.settings.colab_gpu_url
+                    and exact.mode == "evidence"
+                    and "Nền âm" in exact.answer
                 ):
-                    exact.answer_status = "insufficient_evidence"
-                    exact.reason_code = exact.reason_code or "fact_validation_failed"
-                if not exact.steps:
-                    exact.steps = [
-                        "Giới hạn dữ kiện trong báo cáo: " + str(document_id),
-                        "Nhận diện chỉ tiêu và yêu cầu bằng bộ luật trong answers.py.",
-                        "Kiểm tra kỳ, phạm vi, đơn vị, dữ kiện trùng và chất lượng trích xuất.",
-                        "Tính bằng calculator.py và điền mẫu có nguồn."
-                        if exact.mode == "calculation"
-                        else "Điền mẫu từ dữ kiện có nguồn."
-                        if exact.mode == "structured"
-                        else "Dừng trả lời vì chưa vượt qua điều kiện kiểm tra.",
-                    ]
-                return exact
-            linked_structured = structured_metric_linking_answer(
-                self,
+                    if explicit_use_llm:
+                        exact.warnings.append(
+                            "Đã bỏ qua use_llm: câu hỏi số liệu được giải bằng quy tắc, phép tính và trích dẫn cục bộ."
+                        )
+                    if exact.mode in {"structured", "calculation"}:
+                        exact.answer_status = "answered"
+                        exact.reason_code = (
+                            "supported_calculation" if exact.mode == "calculation" else "supported_fact"
+                        )
+                    elif exact.answer_status == "evidence_only" and not self._classify_missing_data_response(
+                        exact, avail_summary
+                    ):
+                        exact.answer_status = "insufficient_evidence"
+                        exact.reason_code = exact.reason_code or "fact_validation_failed"
+                    if not exact.steps:
+                        exact.steps = [
+                            "Giới hạn dữ kiện trong báo cáo: " + str(document_id),
+                            "Nhận diện chỉ tiêu và yêu cầu bằng bộ luật trong answers.py.",
+                            "Kiểm tra kỳ, phạm vi, đơn vị, dữ kiện trùng và chất lượng trích xuất.",
+                            "Tính bằng calculator.py và điền mẫu có nguồn."
+                            if exact.mode == "calculation"
+                            else "Điền mẫu từ dữ kiện có nguồn."
+                            if exact.mode == "structured"
+                            else "Dừng trả lời vì chưa vượt qua điều kiện kiểm tra.",
+                        ]
+                    return exact
+                linked_structured = structured_metric_linking_answer(
+                    self,
+                    question,
+                    document_id,
+                    parsed_query=parsed_query,
+                )
+                if linked_structured is not None:
+                    if explicit_use_llm and linked_structured.mode == "structured":
+                        linked_structured.warnings.append(
+                            "Đã bỏ qua use_llm: câu hỏi số liệu được giải trực tiếp từ bảng fact có cấu trúc (Metric Linking)."
+                        )
+                    if linked_structured.mode == "structured":
+                        linked_structured.answer_status = "answered"
+                        linked_structured.reason_code = (
+                            linked_structured.reason_code or "structured_metric_linked"
+                        )
+                    elif (
+                        linked_structured.answer_status == "evidence_only"
+                        and not self._classify_missing_data_response(linked_structured, avail_summary)
+                    ):
+                        linked_structured.answer_status = "insufficient_evidence"
+                        linked_structured.reason_code = (
+                            linked_structured.reason_code or "fact_validation_failed"
+                        )
+                    return linked_structured
+                table_or_chart = structured_table_or_chart_answer(self, question, document_id)
+                if table_or_chart:
+                    return table_or_chart
+                has_vector_store = hasattr(self.store, "search_embeddings")
+                needs_remote_dense = bool(
+                    self.settings.colab_embeddings_enabled
+                    and self.settings.colab_gpu_url
+                    and (self.retriever.embeddings or has_vector_store)
+                )
+                active_rerank_backend = effective_rerank_backend(self.settings)
+                needs_unlocked_rerank = active_rerank_backend != "none"
+                if not needs_remote_dense and not needs_unlocked_rerank:
+                    evidence = self.retriever.search(question, target_k, document_id)
+
+        if all_qual_targets is not None:
+            return self._ask_all_companies_qualitative(
                 question,
-                document_id,
-                parsed_query=parsed_query,
+                all_qual_targets,
+                effective_use_llm=effective_use_llm,
+                explicit_use_llm=explicit_use_llm,
+                warnings=warnings,
+                lexical_label=lexical_label,
+                graph_label=graph_label,
             )
-            if linked_structured is not None:
-                if explicit_use_llm and linked_structured.mode == "structured":
-                    linked_structured.warnings.append(
-                        "Đã bỏ qua use_llm: câu hỏi số liệu được giải trực tiếp từ bảng fact có cấu trúc (Metric Linking)."
-                    )
-                if linked_structured.mode == "structured":
-                    linked_structured.answer_status = "answered"
-                    linked_structured.reason_code = (
-                        linked_structured.reason_code or "structured_metric_linked"
-                    )
-                elif (
-                    linked_structured.answer_status == "evidence_only"
-                    and not self._classify_missing_data_response(linked_structured, avail_summary)
-                ):
-                    linked_structured.answer_status = "insufficient_evidence"
-                    linked_structured.reason_code = (
-                        linked_structured.reason_code or "fact_validation_failed"
-                    )
-                return linked_structured
-            table_or_chart = structured_table_or_chart_answer(self, question, document_id)
-            if table_or_chart:
-                return table_or_chart
-            has_vector_store = hasattr(self.store, "search_embeddings")
-            needs_remote_dense = bool(
-                self.settings.colab_embeddings_enabled
-                and self.settings.colab_gpu_url
-                and (self.retriever.embeddings or has_vector_store)
-            )
-            active_rerank_backend = effective_rerank_backend(self.settings)
-            needs_unlocked_rerank = active_rerank_backend != "none"
-            if not needs_remote_dense and not needs_unlocked_rerank:
-                evidence = self.retriever.search(question, target_k, document_id)
 
         if needs_remote_dense or active_rerank_backend != "none":
             precomputed_vec: list[float] | None = None

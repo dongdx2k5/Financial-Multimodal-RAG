@@ -48,6 +48,7 @@
     unverified: ['Chưa xác minh', 'neutral'],
   };
 
+  const ALL_DOCS_VALUE = '__ALL__';
   let docs = [];
   let facts = [];
   let currentAnalysis = null;
@@ -79,7 +80,7 @@
       document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
       btn.classList.add('active');
       el(`tab-${btn.dataset.tab}`).classList.add('active');
-      if (btn.dataset.tab === 'graph' && el('docs').value && !graphState.nodes.length) {
+      if (btn.dataset.tab === 'graph' && el('docs').value && el('docs').value !== ALL_DOCS_VALUE && !graphState.nodes.length) {
         loadGraph();
       }
     });
@@ -88,7 +89,7 @@
   // ---- PDF Split-Pane Viewer ----
   function openSourcePage(docId, page, chunkId = null, bbox = null, factId = null) {
     const doc = docs.find((d) => d.id === docId);
-    const total = currentAnalysis?.metadata?.pages || 999;
+    const total = doc?.pages || (currentAnalysis?.metadata?.id === docId ? currentAnalysis?.metadata?.pages : null) || 999;
     viewerState.docId = docId;
     viewerState.page = Math.max(1, Number(page) || 1);
     viewerState.maxPages = total;
@@ -112,8 +113,9 @@
     el('viewerTitle').textContent = `Trang PDF ${viewerState.page} · ${
       bbox ? 'đang tô cam vùng bằng chứng' : 'xem trang gốc'
     }`;
-    el('pageIndicator').textContent = currentAnalysis?.metadata?.pages
-      ? `Trang ${viewerState.page}/${currentAnalysis.metadata.pages}`
+    const docPages = doc?.pages || (currentAnalysis?.metadata?.id === docId ? currentAnalysis?.metadata?.pages : null);
+    el('pageIndicator').textContent = docPages
+      ? `Trang ${viewerState.page}/${docPages}`
       : `Trang ${viewerState.page}`;
     img.hidden = false;
     img.style.width = `${viewerState.zoom}%`;
@@ -232,6 +234,17 @@
       return;
     }
 
+    if (docs.length >= 2) {
+      el('docs').add(new Option(`Tất cả báo cáo (ALL · ${docs.length} DN)`, ALL_DOCS_VALUE));
+      const allCard = make('div', '', `doc-item ${selectedId === ALL_DOCS_VALUE ? 'active' : ''}`);
+      allCard.onclick = () => selectDocument(ALL_DOCS_VALUE);
+      allCard.append(make('div', 'Tất cả báo cáo (ALL)', 'doc-item-title'));
+      const allMeta = make('div', '', 'doc-item-meta');
+      allMeta.append(make('span', `So sánh & xếp hạng ${docs.length} báo cáo`));
+      allCard.append(allMeta);
+      list.append(allCard);
+    }
+
     for (const d of docs) {
       const label = `${d.ticker || 'BCTC'} ${d.year || ''} · ${d.name}`;
       el('docs').add(new Option(label, d.id));
@@ -277,6 +290,11 @@
     el('trace').hidden = true;
     el('evidence').replaceChildren();
     renderChatHistory(id);
+    if (id === ALL_DOCS_VALUE) {
+      el('reportInfo').textContent = `Chế độ ALL: đối chiếu toàn bộ ${docs.length} báo cáo đã nạp.`;
+      el('original').removeAttribute('href');
+      return;
+    }
     await showReport();
   }
 
@@ -479,7 +497,7 @@
 
   el('recoverVlmBtn').onclick = async () => {
     const id = el('docs').value;
-    if (!id) return;
+    if (!id || id === ALL_DOCS_VALUE) return;
     const btn = el('recoverVlmBtn');
     btn.disabled = true;
     el('vlmRecoverStatus').textContent = 'Đang gửi vùng dòng lỗi sang Colab VLM…';
@@ -497,7 +515,7 @@
 
   async function showReport() {
     const id = el('docs').value;
-    if (!id) return;
+    if (!id || id === ALL_DOCS_VALUE) return;
     const d = await request(`/documents/${encodeURIComponent(id)}/analysis`);
     if (el('docs').value !== id) return;
     currentAnalysis = d;
@@ -735,6 +753,7 @@
 
   el('ask').onclick = async () => {
     const reportId = el('docs').value;
+    const isAllMode = reportId === ALL_DOCS_VALUE;
     if (!reportId) {
       el('answer').textContent = 'Hãy nạp hoặc chọn một báo cáo.';
       return;
@@ -743,7 +762,9 @@
     if (!qText) return;
 
     el('ask').disabled = true;
-    el('answer').textContent = 'Đang đối chiếu dữ kiện và bằng chứng…';
+    el('answer').textContent = isAllMode
+      ? `Đang quét và đối chiếu ${docs.length} báo cáo…`
+      : 'Đang đối chiếu dữ kiện và bằng chứng…';
     el('mode').textContent = '';
     el('trace').hidden = true;
     el('evidence').replaceChildren();
@@ -755,7 +776,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           question: qText,
-          document_id: reportId,
+          document_id: isAllMode ? null : reportId,
           use_llm: Boolean(el('useColab').checked),
         }),
       });
@@ -794,7 +815,9 @@
         const box = make('div', '', 'evidence-item');
         const head = make('div', '', 'row');
         head.style.justifyContent = 'space-between';
-        head.append(make('strong', `[${i + 1}] Trang ${v.page} · ${v.extraction_method || 'text'}`));
+        const evDoc = docs.find((x) => x.id === v.document_id);
+        const tickerTag = evDoc?.ticker ? `${evDoc.ticker} · ` : '';
+        head.append(make('strong', `[${i + 1}] ${tickerTag}Trang ${v.page} · ${v.extraction_method || 'text'}`));
         if (v.document_id) {
           const evFactId = (v.graph_facts || []).length === 1 ? v.graph_facts[0].id : null;
           head.append(sourceButton(v.document_id, v.page, v.chunk_id, v.bbox, 'Xem trên PDF', evFactId));
@@ -920,7 +943,7 @@
 
   async function loadGraph() {
     const id = el('docs').value;
-    if (!id) return;
+    if (!id || id === ALL_DOCS_VALUE) return;
     const g = await request(`/documents/${encodeURIComponent(id)}/graph?limit=180`);
     const canvas = el('graphCanvas');
     const w = Math.max(520, canvas.getBoundingClientRect().width || 620);

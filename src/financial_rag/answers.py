@@ -1,11 +1,12 @@
 """Evidence-bound answering and explicit arithmetic for supported financial intents."""
 
+import logging
 import math
 import re
 from decimal import Decimal, localcontext
 from typing import Any
 
-from .calculator import CURRENCY_SCALES, calculate, evaluate_formula
+from .calculator import CURRENCY_SCALES, _unit_scale, calculate, evaluate_formula
 from .extraction import parse_vietnamese_number
 from .financial_tables import (
     fold,
@@ -14,6 +15,10 @@ from .financial_tables import (
     resolve_code_for_standard,
 )
 from .models import AskResponse, Evidence
+
+logger = logging.getLogger(__name__)
+
+ALL_MISSING_LABEL = "Không công bố / Chưa tìm thấy trong báo cáo"
 
 ALIASES = {
     "lnst": "loi nhuan sau thue",
@@ -1768,6 +1773,682 @@ def structured_table_or_chart_answer(
     )
 
 
+_ALL_QUALITATIVE_SIGNALS = (
+    "kiem toan",
+    "y kien",
+    "don vi kiem toan",
+    "cong ty kiem toan",
+    "nhan su",
+    "nhan vien",
+    "lao dong",
+    "chinh sach",
+    "ghi nhan",
+    "no xau",
+    "kho doi",
+    "du phong no",
+    "rui ro",
+    "su kien sau",
+    "thuyet minh",
+    "tai sao",
+    "vi sao",
+    "nguyen nhan",
+    "giai thich",
+    "tom tat",
+    "co dong lon",
+    "ban lanh dao",
+    "hoi dong quan tri",
+    "ke hoach",
+    "trien vong",
+    "tranh chap",
+    "kien tung",
+)
+
+_ALL_MULTI_ENTITY_NOUN_RE = re.compile(
+    r"\b(?:doanh\s+nghiep|cong\s+ty|ma\s+chung\s+khoan|ma\s+co\s+phieu|"
+    r"co\s+phieu|don\s+vi|cac\s+ben)\b"
+)
+_ALL_INTERNAL_BREAKDOWN_RE = re.compile(
+    r"\b(?:mang|linh\s+vuc|bo\s+phan|san\s+pham|khach\s+hang|nha\s+cung\s+cap|"
+    r"co\s+dong|quy|nam|thang|khoan\s+muc|kenh|khu\s+vuc|thi\s+truong)\s+nao\b"
+)
+_ALL_COLLECTIVE_PHRASE_RE = re.compile(
+    r"\b(?:trong|giua|cua|so\s+voi)\s+(?:tat\s+ca\s+|toan\s+bo\s+|cac\s+|nhung\s+)?"
+    r"(?:\d+\s+)?(?:doanh\s+nghiep|cong\s+ty|ma\s+chung\s+khoan|ma\s+co\s+phieu|"
+    r"co\s+phieu|bao\s+cao)\b"
+    r"|\b(?:tat\s+ca|toan\s+bo|cac|nhung)\s+(?:\d+\s+)?"
+    r"(?:doanh\s+nghiep|cong\s+ty|ma\s+chung\s+khoan|ma\s+co\s+phieu|bao\s+cao)\b"
+    r"|\b(?:so\s+sanh|xep\s+hang|thong\s+ke|tong\s+hop|liet\s+ke|doi\s+chieu)\s+"
+    r"(?:tat\s+ca\s+|toan\s+bo\s+|cac\s+|nhung\s+|giua\s+)?(?:\d+\s+)?"
+    r"(?:doanh\s+nghiep|cong\s+ty|ma\s+chung\s+khoan|ma\s+co\s+phieu|bao\s+cao)\b"
+)
+_ALL_WHICH_COMPANY_RE = re.compile(
+    r"\b(?:doanh\s+nghiep|cong\s+ty|ma\s+co\s+phieu|ma\s+chung\s+khoan|don\s+vi)\s+nao\b"
+)
+_ALL_TOP_RANK_RE = re.compile(r"\b(?:top|bottom)\s*\d+\b")
+_ALL_RANK_WORD_RE = re.compile(r"\bxep\s+hang\b")
+_ALL_SUPERLATIVE_RE = re.compile(
+    r"\b(?:cao\s+nhat|thap\s+nhat|lon\s+nhat|nho\s+nhat|tot\s+nhat|"
+    r"kem\s+nhat|manh\s+nhat|nhieu\s+nhat|it\s+nhat)\b"
+)
+_ALL_SINGLE_COMPANY_OWNER_RE = re.compile(
+    r"\bcua\s+cong\s+ty\b(?!\s+nao\b)"
+    r"|\bcong\s+ty\s+co\s+(?:mang|linh\s+vuc|bo\s+phan|san\s+pham|khoan\s+muc)\b"
+)
+_ALL_BREAKDOWN_TARGET_RE = re.compile(
+    r"\b(?:khach\s+hang|nha\s+cung\s+cap|co\s+dong|san\s+pham|mang|bo\s+phan|linh\s+vuc)\b"
+)
+
+
+def is_all_companies_query(question: str) -> bool:
+    """Classify whether a query explicitly asks to rank/compare/aggregate across multiple companies."""
+    q = fold(question)
+    if not q.strip():
+        return False
+
+    has_collective = bool(_ALL_COLLECTIVE_PHRASE_RE.search(q))
+    has_which_company = bool(_ALL_WHICH_COMPANY_RE.search(q))
+    has_multi_noun = bool(_ALL_MULTI_ENTITY_NOUN_RE.search(q))
+    has_rank_word = bool(_ALL_RANK_WORD_RE.search(q))
+    has_top_n = bool(_ALL_TOP_RANK_RE.search(q))
+    has_superlative = bool(_ALL_SUPERLATIVE_RE.search(q))
+
+    # Reject single-company internal breakdowns like "Công ty có mảng nào doanh thu cao nhất?"
+    # unless the question also carries an explicit collective or "công ty nào" marker.
+    if _ALL_INTERNAL_BREAKDOWN_RE.search(q) and not has_which_company and not has_collective:
+        return False
+    if _ALL_SINGLE_COMPANY_OWNER_RE.search(q) and not has_which_company and not has_collective:
+        return False
+
+    if has_which_company:
+        return True
+    if has_collective:
+        # Avoid matching "của công ty" (singular possessive) without explicit plural/count/selector signal.
+        if re.search(r"\bcua\s+cong\s+ty\b", q) and not re.search(
+            r"\b(?:cac|nhung|tat\s+ca|toan\s+bo|\d+)\s+(?:doanh\s+nghiep|cong\s+ty|ma\s+co\s+phieu|ma\s+chung\s+khoan|bao\s+cao)\b"
+            r"|\bgiua\s+(?:cac|nhung|\d+)\b",
+            q,
+        ):
+            return False
+        # Avoid matching singular "trong báo cáo" / "của báo cáo" / "so sánh báo cáo".
+        return not (
+            re.fullmatch(r".*\b(?:trong|cua|voi)\s+bao\s+cao\b.*", q)
+            and not re.search(
+                r"\b(?:cac|nhung|tat\s+ca|toan\s+bo|\d+)\s+bao\s+cao\b"
+                r"|\b(?:doanh\s+nghiep|cong\s+ty|ma\s+co\s+phieu|ma\s+chung\s+khoan)\b"
+                r"|\b(?:xep\s+hang|top\s*\d+|bottom\s*\d+)\b",
+                q,
+            )
+        )
+    if has_rank_word:
+        return True
+    if has_top_n:
+        return not (_ALL_BREAKDOWN_TARGET_RE.search(q) and not has_multi_noun)
+    return bool(has_superlative and has_multi_noun)
+
+
+def collect_all_company_targets(
+    service,
+    question: str,
+    explicit_doc_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Select one representative indexed report per company (ticker) for ALL-mode QA."""
+    indexed_ids = {c.document_id for c in service.retriever.chunks}
+    raw_reports = list(service.graph.list_reports())
+    reports_by_id: dict[str, dict[str, Any]] = {
+        str(r["id"]): dict(r) for r in raw_reports if r.get("id") in indexed_ids
+    }
+    for c in service.retriever.chunks:
+        if c.document_id not in reports_by_id:
+            reports_by_id[c.document_id] = {
+                "id": c.document_id,
+                "ticker": None,
+                "year": None,
+                "scope": None,
+                "accounting_standard": None,
+                "name": c.source,
+            }
+
+    if explicit_doc_ids:
+        allowed = [did for did in dict.fromkeys(explicit_doc_ids) if did in reports_by_id]
+        candidates = [reports_by_id[did] for did in allowed]
+    else:
+        candidates = list(reports_by_id.values())
+
+    q_fold = fold(question)
+    q_years = [int(y) for y in re.findall(r"\b(20\d{2})\b", q_fold)]
+    wanted_scope = (
+        "consolidated"
+        if "hop nhat" in q_fold
+        else ("separate" if "rieng" in q_fold else None)
+    )
+
+    by_company: dict[str, list[dict[str, Any]]] = {}
+    for rep in candidates:
+        meta = service.store.get_document_metadata(str(rep["id"])) if hasattr(service, "store") else None
+        merged = {**rep, **(meta or {})}
+        merged["id"] = str(rep["id"])
+        raw_key = merged.get("ticker") or merged.get("name") or merged["id"]
+        company_key = str(raw_key).strip().upper()
+        if not company_key:
+            company_key = merged["id"].upper()
+        by_company.setdefault(company_key, []).append(merged)
+
+    targets: list[dict[str, Any]] = []
+    for company_key in sorted(by_company):
+        reps = by_company[company_key]
+
+        def _score_rep(rep: dict[str, Any]) -> tuple[int, int, int, str]:
+            rep_year = int(rep["year"]) if str(rep.get("year") or "").isdigit() else 0
+            year_match = 1 if (q_years and rep_year in q_years) else 0
+            rep_scope = str(rep.get("scope") or "").lower()
+            if wanted_scope:
+                scope_match = 2 if rep_scope == wanted_scope else 0
+            else:
+                scope_match = 2 if rep_scope == "consolidated" else (1 if rep_scope == "separate" else 0)
+            return (year_match, scope_match, rep_year, str(rep["id"]))
+
+        chosen = max(reps, key=_score_rep)
+        targets.append(
+            {
+                "document_id": str(chosen["id"]),
+                "ticker": str(chosen.get("ticker") or company_key).strip().upper(),
+                "year": chosen.get("year"),
+                "scope": chosen.get("scope"),
+                "accounting_standard": chosen.get("accounting_standard"),
+                "name": chosen.get("name") or chosen["id"],
+            }
+        )
+    return targets
+
+
+def _expand_all_quant_query(question: str) -> str:
+    """Expand quantitative abbreviations & English synonyms for ALL-mode metric matching."""
+    from .metric_linking import METRIC_ABBREVIATIONS
+
+    q = expand_query(question)
+    extra_aliases = (
+        ("bien loi nhuan gop", "bien loi nhuan gop"),
+        ("gross profit margin", "bien loi nhuan gop"),
+        ("gross margin", "bien loi nhuan gop"),
+        ("bien lai gop", "bien loi nhuan gop"),
+        ("net profit margin", "bien loi nhuan rong"),
+        ("net margin", "bien loi nhuan rong"),
+        ("operating profit margin", "bien loi nhuan hoat dong"),
+        ("operating margin", "bien loi nhuan hoat dong"),
+        ("ros", "bien loi nhuan rong"),
+        ("cfo", "dong tien kinh doanh"),
+        ("cfi", "dong tien dau tu"),
+        ("cff", "dong tien tai chinh"),
+        ("return on assets", "roa"),
+        ("return on equity", "roe"),
+        ("debt to equity", "no tren von chu so huu"),
+        ("current ratio", "kha nang thanh toan hien hanh"),
+    )
+    for alias, full in extra_aliases:
+        q = re.sub(r"\b" + re.escape(alias) + r"\b", full, q)
+    for alias, full in METRIC_ABBREVIATIONS:
+        q = re.sub(r"\b" + re.escape(alias) + r"\b", full, q)
+    # Normalize cashflow canonical phrases to INTENTS keys.
+    q = q.replace("luu chuyen tien thuan tu hoat dong kinh doanh", "dong tien kinh doanh")
+    q = q.replace("luu chuyen tien thuan tu hoat dong dau tu", "dong tien dau tu")
+    q = q.replace("luu chuyen tien thuan tu hoat dong tai chinh", "dong tien tai chinh")
+    q = q.replace("gia von hang ban", "gia von")
+    return q
+
+
+def _pick_best_fact(
+    facts: list[Any],
+    *,
+    wanted_scope: str | None,
+    wanted_years: set[int],
+    allow_needs_review: bool = False,
+) -> tuple[Any | None, bool]:
+    """Select the best matching fact for one company. Returns (fact, is_needs_review_only)."""
+    if not facts:
+        return None, False
+    pool = list(facts)
+    if wanted_scope:
+        scoped = [f for f in pool if f.scope == wanted_scope]
+        if not scoped:
+            return None, False
+        pool = scoped
+    else:
+        cons = [f for f in pool if f.scope == "consolidated"]
+        if cons:
+            pool = cons
+    if wanted_years:
+        yr = [
+            f
+            for f in pool
+            if f.period in wanted_years
+            or any(str(y) in (f.period_label or "") for y in wanted_years)
+        ]
+        if not yr:
+            return None, False
+        pool = yr
+
+    valid = [f for f in pool if f.quality != "needs_review"]
+    if not valid:
+        if not allow_needs_review:
+            return None, True
+        valid = pool
+    quality_rank = {"verified": 3, "consistent": 2, "unverified": 1, "ocr_unverified": 1}
+    valid.sort(
+        key=lambda f: (
+            f.period_label or str(f.period or ""),
+            quality_rank.get(f.quality or "", 0),
+        ),
+        reverse=True,
+    )
+    return valid[0], valid[0].quality == "needs_review"
+
+
+def all_companies_quantitative_answer(
+    service,
+    question: str,
+    targets: list[dict[str, Any]],
+) -> AskResponse | None:
+    """Branch 1 (ALL_STRUCTURED_QUANTITATIVE): rank/compare FinancialFacts across companies with Decimal."""
+    q_fold = fold(question)
+    if any(term in q_fold for term in _ALL_QUALITATIVE_SIGNALS):
+        return None
+    if len(targets) < 2:
+        return None
+
+    q_exp = _expand_all_quant_query(question)
+
+    # Identify metric specification: return ratio (ROA/ROE) -> ratio -> margin -> single intent.
+    spec_kind: str | None = None
+    spec_label = ""
+    return_denom_key: str | None = None
+    ratio_pair: tuple[str, str, str, str] | None = None  # (num_stmt, num_code, den_stmt, den_code)
+    single_pair: tuple[str, str] | None = None
+
+    for phrase, denom_key, display in sorted(RETURN_RATIO_INTENTS, key=lambda x: len(x[0]), reverse=True):
+        if re.search(r"\b" + re.escape(phrase) + r"\b", q_exp):
+            spec_kind = "return_ratio"
+            return_denom_key = denom_key
+            spec_label = display
+            break
+
+    if spec_kind is None:
+        for phrase, r_stmt, num_c, den_c, display in sorted(RATIO_INTENTS, key=lambda x: len(x[0]), reverse=True):
+            if re.search(r"\b" + re.escape(phrase) + r"\b", q_exp):
+                spec_kind = "ratio"
+                ratio_pair = (r_stmt, num_c, r_stmt, den_c)
+                spec_label = display
+                break
+
+    if spec_kind is None:
+        if re.search(r"\bbien\s+loi\s+nhuan\s+gop\b", q_exp):
+            spec_kind = "ratio"
+            ratio_pair = ("income", "20", "income", "10")
+            spec_label = "Biên lợi nhuận gộp"
+        elif re.search(r"\bbien\s+loi\s+nhuan\s+(?:rong|sau\s+thue)\b", q_exp):
+            spec_kind = "ratio"
+            ratio_pair = ("income", "60", "income", "10")
+            spec_label = "Biên lợi nhuận ròng (ROS)"
+
+    if spec_kind is None:
+        for phrase, stmt, code in sorted(INTENTS, key=lambda x: len(x[0]), reverse=True):
+            if re.search(r"\b" + re.escape(phrase) + r"\b", q_exp):
+                spec_kind = "single"
+                single_pair = (stmt, code)
+                spec_label = phrase
+                break
+
+    if spec_kind is None:
+        return None
+
+    wanted_scope = (
+        "consolidated"
+        if "hop nhat" in q_exp
+        else ("separate" if "rieng" in q_exp else None)
+    )
+    wanted_years = {int(y) for y in re.findall(r"\b(20\d{2})\b", q_exp)}
+    ascending = any(
+        term in q_exp
+        for term in ("thap nhat", "nho nhat", "it nhat", "kem nhat", "tang dan", "bottom")
+    )
+    top_n: int | None = None
+    if m_top := re.search(r"\b(?:top|bottom)\s*(\d+)\b", q_exp):
+        top_n = max(1, int(m_top.group(1)))
+
+    chunk_map = {c.id: c for c in service.retriever.chunks}
+    valid_entries: list[dict[str, Any]] = []
+    review_entries: list[dict[str, Any]] = []
+    missing_entries: list[dict[str, Any]] = []
+
+    def _get_code_facts(doc_id: str, all_facts: list[Any], doc_std: str | None, stmt: str, code: str) -> list[Any]:
+        resolved = resolve_code_for_standard(stmt, code, doc_std, source_standard="tt99")
+        if resolved is None:
+            return []
+        tgt_stmt, tgt_code = resolved
+        found = service.store.get_facts_by_code(doc_id, tgt_stmt, tgt_code) if hasattr(service, "store") else []
+        if not found:
+            found = [f for f in all_facts if (f.statement, str(f.metric_code)) == (tgt_stmt, tgt_code)]
+        if not found and tgt_stmt == "balance" and tgt_code in {"280", "270"}:
+            found = _select_total_assets_facts(all_facts, doc_std)
+        return found
+
+    def _valid_prov(doc_id: str, fact_obj: Any) -> Any | None:
+        ch = chunk_map.get(fact_obj.chunk_id)
+        if (
+            ch is None
+            or ch.document_id != doc_id
+            or ch.page != fact_obj.page
+            or ch.source != fact_obj.source
+            or not matches_numeric_source(fact_obj, ch)
+        ):
+            return None
+        return ch
+
+    for target in targets:
+        doc_id = target["document_id"]
+        ticker = target["ticker"]
+        all_facts = (
+            (service.store.load_facts(doc_id) if hasattr(service, "store") else None)
+            or service.graph.get_facts(doc_id)
+        )
+        doc_std = target.get("accounting_standard")
+        if doc_std not in {"tt99", "tt200"}:
+            doc_std = infer_standard_from_facts(all_facts)
+
+        if spec_kind == "single":
+            assert single_pair is not None
+            pool = _get_code_facts(doc_id, all_facts, doc_std, single_pair[0], single_pair[1])
+            chosen, is_review = _pick_best_fact(
+                pool, wanted_scope=wanted_scope, wanted_years=wanted_years
+            )
+            if chosen is None and not is_review:
+                missing_entries.append({"ticker": ticker, "document_id": doc_id})
+                continue
+            if is_review:
+                review_fact, _ = _pick_best_fact(
+                    pool,
+                    wanted_scope=wanted_scope,
+                    wanted_years=wanted_years,
+                    allow_needs_review=True,
+                )
+                review_entries.append(
+                    {
+                        "ticker": ticker,
+                        "document_id": doc_id,
+                        "page": review_fact.page if review_fact else None,
+                        "period": (review_fact.period_label or str(review_fact.period or "")) if review_fact else "",
+                    }
+                )
+                continue
+            ch = _valid_prov(doc_id, chosen)
+            if ch is None:
+                missing_entries.append({"ticker": ticker, "document_id": doc_id})
+                continue
+            try:
+                raw_val = _ensure_finite_decimal(chosen.value)
+            except ValueError:
+                missing_entries.append({"ticker": ticker, "document_id": doc_id})
+                continue
+            scale = _unit_scale(chosen.unit)
+            sort_val = raw_val * scale if scale is not None else raw_val
+            if spec_label == single_pair[1] or spec_kind == "single":
+                spec_label = chosen.metric or spec_label
+            valid_entries.append(
+                {
+                    "ticker": ticker,
+                    "document_id": doc_id,
+                    "doc_std": doc_std,
+                    "period": chosen.period_label or str(chosen.period or ""),
+                    "period_kind": chosen.period_kind,
+                    "scope": chosen.scope,
+                    "sort_value": sort_val,
+                    "display_value": f"{number(raw_val)} {chosen.unit or ''}".strip(),
+                    "normalized_vnd": sort_val if scale is not None else None,
+                    "unit": chosen.unit or "",
+                    "page": chosen.page,
+                    "facts": [chosen],
+                    "chunk": ch,
+                    "extraction_method": chosen.extraction_method or ch.extraction_method,
+                    "converted": scale is not None and scale != Decimal(1),
+                }
+            )
+            continue
+
+        # Ratio or Return Ratio (ROA/ROE)
+        if spec_kind == "ratio":
+            assert ratio_pair is not None
+            n_stmt, n_code, d_stmt, d_code = ratio_pair
+            num_pool = _get_code_facts(doc_id, all_facts, doc_std, n_stmt, n_code)
+            den_pool = _get_code_facts(doc_id, all_facts, doc_std, d_stmt, d_code)
+            num_f, num_rev = _pick_best_fact(num_pool, wanted_scope=wanted_scope, wanted_years=wanted_years)
+            den_f, den_rev = _pick_best_fact(den_pool, wanted_scope=wanted_scope, wanted_years=wanted_years)
+            if num_rev or den_rev:
+                rf, _ = _pick_best_fact(num_pool or den_pool, wanted_scope=wanted_scope, wanted_years=wanted_years, allow_needs_review=True)
+                review_entries.append({"ticker": ticker, "document_id": doc_id, "page": rf.page if rf else None, "period": (rf.period_label or "") if rf else ""})
+                continue
+            if num_f is None or den_f is None:
+                missing_entries.append({"ticker": ticker, "document_id": doc_id})
+                continue
+            # Match same period & scope when possible.
+            same_den = [f for f in den_pool if f.quality != "needs_review" and f.scope == num_f.scope and f.period_label == num_f.period_label]
+            if not same_den:
+                missing_entries.append({"ticker": ticker, "document_id": doc_id})
+                continue
+            den_f = same_den[0]
+            ch_n, ch_d = _valid_prov(doc_id, num_f), _valid_prov(doc_id, den_f)
+            if ch_n is None or ch_d is None:
+                missing_entries.append({"ticker": ticker, "document_id": doc_id})
+                continue
+            try:
+                calc_res = evaluate_formula(
+                    "f0 / f1 * 100",
+                    {"f0": num_f, "f1": den_f},
+                    result_unit="%",
+                )
+                val_dec = _ensure_finite_decimal(calc_res["value"])
+            except ValueError:
+                missing_entries.append({"ticker": ticker, "document_id": doc_id})
+                continue
+            valid_entries.append(
+                {
+                    "ticker": ticker,
+                    "document_id": doc_id,
+                    "doc_std": doc_std,
+                    "period": num_f.period_label or str(num_f.period or ""),
+                    "period_kind": num_f.period_kind,
+                    "scope": num_f.scope,
+                    "sort_value": val_dec,
+                    "display_value": f"{decimal_vi(val_dec, 2)} %",
+                    "normalized_vnd": None,
+                    "unit": "%",
+                    "page": num_f.page,
+                    "facts": [num_f, den_f],
+                    "chunk": ch_n,
+                    "extraction_method": num_f.extraction_method or ch_n.extraction_method,
+                    "converted": True,
+                }
+            )
+            continue
+
+        # Return Ratio (ROA / ROE)
+        num_pool = _get_code_facts(doc_id, all_facts, doc_std, "income", "60")
+        den_pool = (
+            _select_total_assets_facts(all_facts, doc_std)
+            if return_denom_key == "total_assets"
+            else _get_code_facts(doc_id, all_facts, doc_std, "balance", "400")
+        )
+        num_f, num_rev = _pick_best_fact(num_pool, wanted_scope=wanted_scope, wanted_years=wanted_years)
+        if num_rev:
+            rf, _ = _pick_best_fact(num_pool, wanted_scope=wanted_scope, wanted_years=wanted_years, allow_needs_review=True)
+            review_entries.append({"ticker": ticker, "document_id": doc_id, "page": rf.page if rf else None, "period": (rf.period_label or "") if rf else ""})
+            continue
+        if num_f is None:
+            missing_entries.append({"ticker": ticker, "document_id": doc_id})
+            continue
+        scoped_den = [f for f in den_pool if f.scope == num_f.scope]
+        valid_den = [f for f in scoped_den if f.quality != "needs_review"]
+        if not valid_den and scoped_den:
+            review_entries.append({"ticker": ticker, "document_id": doc_id, "page": scoped_den[0].page, "period": scoped_den[0].period_label or ""})
+            continue
+        end_cands = [
+            f
+            for f in valid_den
+            if f.period == num_f.period and not (f.period_label or "").endswith("-01-01")
+        ]
+        if not end_cands:
+            missing_entries.append({"ticker": ticker, "document_id": doc_id})
+            continue
+        end_cands.sort(key=lambda f: f.period_label or "", reverse=True)
+        end_f = end_cands[0]
+        start_cands = [
+            f
+            for f in valid_den
+            if f.period_label in {f"{num_f.period}-01-01", f"{(num_f.period or 0) - 1}-12-31"}
+        ]
+        start_f = start_cands[0] if start_cands else None
+        ch_n, ch_e = _valid_prov(doc_id, num_f), _valid_prov(doc_id, end_f)
+        if ch_n is None or ch_e is None or (start_f is not None and _valid_prov(doc_id, start_f) is None):
+            missing_entries.append({"ticker": ticker, "document_id": doc_id})
+            continue
+        try:
+            if start_f is not None:
+                calc_res = evaluate_formula(
+                    "f0 / avg(f1, f2) * 100",
+                    {"f0": num_f, "f1": end_f, "f2": start_f},
+                    result_unit="%",
+                )
+                used = [num_f, end_f, start_f]
+            else:
+                calc_res = evaluate_formula(
+                    "f0 / f1 * 100",
+                    {"f0": num_f, "f1": end_f},
+                    result_unit="%",
+                )
+                used = [num_f, end_f]
+            val_dec = _ensure_finite_decimal(calc_res["value"])
+        except ValueError:
+            missing_entries.append({"ticker": ticker, "document_id": doc_id})
+            continue
+        valid_entries.append(
+            {
+                "ticker": ticker,
+                "document_id": doc_id,
+                "doc_std": doc_std,
+                "period": num_f.period_label or str(num_f.period or ""),
+                "period_kind": num_f.period_kind,
+                "scope": num_f.scope,
+                "sort_value": val_dec,
+                "display_value": f"{decimal_vi(val_dec, 2)} %",
+                "normalized_vnd": None,
+                "unit": "%",
+                "page": num_f.page,
+                "facts": used,
+                "chunk": ch_n,
+                "extraction_method": num_f.extraction_method or ch_n.extraction_method,
+                "converted": True,
+            }
+        )
+
+    valid_entries.sort(
+        key=lambda e: (e["sort_value"] if ascending else -e["sort_value"], e["ticker"])
+    )
+    ranked_entries = valid_entries[:top_n] if top_n is not None else valid_entries
+
+    tickers_str = ", ".join(t["ticker"] for t in targets)
+    logger.info(
+        "ALL QA [ALL_STRUCTURED_QUANTITATIVE] scanned=%d (%s) valid=%d review=%d missing=%d metric=%s",
+        len(targets),
+        tickers_str,
+        len(valid_entries),
+        len(review_entries),
+        len(missing_entries),
+        spec_label,
+    )
+
+    warnings: list[str] = []
+    if len({e["scope"] for e in valid_entries}) > 1:
+        warnings.append(
+            "Lưu ý tính so sánh: tập kết quả có trộn báo cáo hợp nhất (consolidated) và riêng (separate); xem cột Phạm vi."
+        )
+    if len({e["period_kind"] for e in valid_entries}) > 1:
+        warnings.append(
+            "Lưu ý tính so sánh: tập kết quả có khác loại kỳ (ví dụ cả năm vs bán niên/quý); xem cột Kỳ."
+        )
+    if any(e["extraction_method"] == "ocr" for e in ranked_entries):
+        warnings.append("Một số số liệu lấy từ OCR; hãy đối chiếu chữ và số với trang PDF gốc.")
+
+    # Use normalized VND display when companies report in mixed currency scales.
+    vnd_units = {e["unit"] for e in valid_entries if e["normalized_vnd"] is not None}
+    show_normalized_vnd = spec_kind == "single" and len(vnd_units) > 1
+
+    evidence: list[Evidence] = []
+    lines: list[str] = [
+        f"Bảng xếp hạng '{spec_label}' ({'tăng dần' if ascending else 'giảm dần'}"
+        + (f", top {top_n}" if top_n is not None else "")
+        + "):",
+        (
+            f"Đã quét {len(targets)} doanh nghiệp: {tickers_str} "
+            f"(Hợp lệ: {len(valid_entries)} | Cần đối chiếu: {len(review_entries)} | Không công bố: {len(missing_entries)})."
+        ),
+        "",
+        "| Hạng | Mã CK | Kỳ | Phạm vi | Giá trị | Nguồn |",
+        "|---:|---|---|---|---|---|",
+    ]
+    for rank, entry in enumerate(ranked_entries, 1):
+        cite_idx = len(evidence) + 1
+        ch = entry["chunk"]
+        main_fact = entry["facts"][0]
+        evidence.append(
+            Evidence(
+                chunk_id=ch.id,
+                source=ch.source,
+                page=ch.page,
+                text=ch.text,
+                score=1.0,
+                graph_facts=entry["facts"],
+                document_id=entry["document_id"],
+                source_url=f"/documents/{entry['document_id']}/file#page={ch.page}",
+                bbox=main_fact.bbox or ch.bbox,
+                extraction_method=entry["extraction_method"],
+            )
+        )
+        scope_vi = "Hợp nhất" if entry["scope"] == "consolidated" else ("Riêng" if entry["scope"] == "separate" else entry["scope"])
+        std_tag = f" ({entry['doc_std'].upper()})" if entry["doc_std"] in {"tt99", "tt200"} else ""
+        if show_normalized_vnd and entry["normalized_vnd"] is not None:
+            val_text = f"{number(entry['normalized_vnd'])} VND (gốc: {entry['display_value']})"
+        else:
+            val_text = entry["display_value"]
+        lines.append(
+            f"| {rank} | {entry['ticker']}{std_tag} | {entry['period']} | {scope_vi} | {val_text} | [{cite_idx}] Tr.{entry['page']} |"
+        )
+
+    for entry in review_entries:
+        page_note = f"trang PDF {entry['page']}" if entry.get("page") else "báo cáo gốc"
+        lines.append(
+            f"| - | {entry['ticker']} | {entry['period'] or '-'} | - | "
+            f"Có số liệu nhưng chưa khớp kiểm tra kế toán (needs_review) — cần đối chiếu {page_note} | - |"
+        )
+
+    for entry in missing_entries:
+        lines.append(
+            f"| - | {entry['ticker']} | - | - | {ALL_MISSING_LABEL} | - |"
+        )
+
+    any_converted = spec_kind != "single" or show_normalized_vnd or any(e["converted"] for e in valid_entries)
+    return AskResponse(
+        answer="\n".join(lines),
+        evidence=evidence,
+        mode="calculation" if any_converted else "structured",
+        warnings=warnings,
+        answer_status="answered" if valid_entries else "insufficient_data",
+        reason_code="all_companies_quantitative_ranking",
+        steps=[
+            f"Nhánh thực thi: ALL_STRUCTURED_QUANTITATIVE (chỉ tiêu: '{spec_label}').",
+            f"Đã quét {len(targets)} doanh nghiệp: {tickers_str}.",
+            f"Ánh xạ chuẩn kế toán TT99/TT200, chuẩn hóa đơn vị và sắp xếp bằng Python Decimal (hợp lệ: {len(valid_entries)}, needs_review: {len(review_entries)}, thiếu: {len(missing_entries)}).",
+        ],
+    )
+
+
 def detect_multi_document_targets(
     service,
     question: str,
@@ -1795,11 +2476,26 @@ def detect_multi_document_targets(
             by_ticker.setdefault(ticker, []).append(rep)
 
     matched_tickers: list[str] = []
+    q_fold = fold(question)
+    from .metric_linking import KNOWN_COMPANY_ALIASES
+
     for ticker in sorted(by_ticker, key=len, reverse=True):
         if re.search(rf"(?<![A-Za-z0-9]){re.escape(ticker)}(?![A-Za-z0-9])", question, re.IGNORECASE):
             matched_tickers.append(ticker)
+            continue
+        aliases = KNOWN_COMPANY_ALIASES.get(ticker, ())
+        if any(
+            len(alias) >= 4
+            and re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", q_fold)
+            for alias in aliases
+        ):
+            matched_tickers.append(ticker)
 
     if not matched_tickers:
+        if is_all_companies_query(question):
+            all_targets = collect_all_company_targets(service, question)
+            if len(all_targets) >= 2:
+                return [t["document_id"] for t in all_targets]
         return None
 
     q_years = [int(y) for y in re.findall(r"\b(20\d{2})\b", fold(question))]
@@ -1862,7 +2558,7 @@ def multi_document_answer(
 ) -> AskResponse | None:
     """Resolve deterministic comparison or time-series QA across >= 2 reports."""
     q = expand_query(question)
-    if any(term in q for term in _QUALITATIVE_TERMS):
+    if any(term in q for term in (*_QUALITATIVE_TERMS, *_ALL_QUALITATIVE_SIGNALS)):
         return None
 
     matched_intent: tuple[str, str, str] | None = None

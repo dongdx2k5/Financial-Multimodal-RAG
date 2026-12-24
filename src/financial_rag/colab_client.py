@@ -721,6 +721,7 @@ def validate_output(
     question: str = "",
     *,
     computed_numbers: set[str] | None = None,
+    allow_missing_rows: bool = False,
 ) -> str | None:
     """Verify citations, numeric grounding (unit conversion, <=1% rounding, derived math), and causal prose."""
     citations = _extract_citations(output)
@@ -762,6 +763,17 @@ def validate_output(
         if not refs:
             if not claims and stripped.endswith(":"):
                 continue
+            if allow_missing_rows and not claims:
+                f_para = fold(stripped)
+                if (
+                    re.fullmatch(r"\|?[\s:\-|]+\|?", stripped)
+                    or (stripped.startswith("|") and stripped.endswith("|") and any(h in f_para for h in ("ma ck", "doanh nghiep", "nguon", "thong tin")))
+                    or any(
+                        m in f_para
+                        for m in ("khong cong bo", "chua tim thay", "khong co trong bao cao", "khong du du lieu")
+                    )
+                ):
+                    continue
             return "Phản hồi Colab thiếu trích dẫn hợp lệ; đang trả bằng chứng gốc."
         if claims:
             folded_para = fold(stripped)
