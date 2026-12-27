@@ -103,7 +103,7 @@ def extract_metric_hierarchy_edges(
 def select_document_graph_nodes(
     document_id: str, nodes_by_id: dict[str, dict[str, Any]], limit: int
 ) -> list[str]:
-    """Select document graph node IDs prioritizing semantic backbone over raw chunks."""
+    """Select document graph node IDs prioritizing a connected semantic subgraph."""
     clamped = min(max(limit, 1), 1000)
     report_ids = [document_id] if document_id in nodes_by_id else []
     company_ids: list[str] = []
@@ -132,71 +132,167 @@ def select_document_graph_nodes(
 
     company_ids.sort()
     period_ids.sort()
-    metric_ids.sort()
     other_ids.sort()
-    fact_ids.sort(
-        key=lambda nid: (
-            0 if nodes_by_id[nid].get("quality") in {"verified", "consistent"} else 1,
-            0 if nodes_by_id[nid].get("note_ref") else 1,
-            str(nodes_by_id[nid].get("statement") or ""),
-            str(nodes_by_id[nid].get("metric_code") or ""),
-            nid,
+
+    hierarchy_names = {k.casefold() for k in METRIC_HIERARCHY} | {
+        v.casefold() for v in METRIC_HIERARCHY.values()
+    }
+    metric_has_code: dict[str, bool] = {}
+    metric_verified_count: dict[str, int] = {}
+    metric_fact_count: dict[str, int] = {}
+    for fid in fact_ids:
+        attrs = nodes_by_id[fid]
+        m_name = str(attrs.get("metric") or "").casefold()
+        if not m_name:
+            continue
+        mid = f"metric:{m_name}"
+        if attrs.get("metric_code"):
+            metric_has_code[mid] = True
+        if attrs.get("quality") in {"verified", "consistent"}:
+            metric_verified_count[mid] = metric_verified_count.get(mid, 0) + 1
+        metric_fact_count[mid] = metric_fact_count.get(mid, 0) + 1
+
+    metric_ids.sort(
+        key=lambda mid: (
+            0 if str(nodes_by_id[mid].get("name") or "").casefold() in hierarchy_names else 1,
+            0 if metric_has_code.get(mid) else 1,
+            -metric_verified_count.get(mid, 0),
+            -metric_fact_count.get(mid, 0),
+            mid,
         )
     )
-
-    backbone = report_ids + company_ids + period_ids + metric_ids
-    ordered = backbone[:clamped]
-    rem = clamped - len(ordered)
 
     def _chunk_default_key(cid: str) -> tuple[int, int, str]:
         attrs = nodes_by_id[cid]
         return (0 if attrs.get("note_ref") else 1, int(attrs.get("page") or 0), cid)
 
-    if rem > 0:
-        if len(fact_ids) + len(chunk_ids) <= rem:
-            ordered.extend(fact_ids)
-            ordered.extend(sorted(chunk_ids, key=_chunk_default_key))
-        elif fact_ids and chunk_ids:
-            chunk_budget = (
-                min(len(chunk_ids), max(10, rem // 4))
-                if rem >= 20
-                else min(len(chunk_ids), rem // 3)
-            )
-            fact_budget = rem - chunk_budget
-            if len(fact_ids) < fact_budget:
-                fact_budget = len(fact_ids)
-                chunk_budget = min(len(chunk_ids), rem - fact_budget)
-            chosen_facts = fact_ids[:fact_budget]
-            chosen_fact_chunk_ids = {
-                nodes_by_id[fid].get("chunk_id")
-                for fid in chosen_facts
-                if nodes_by_id[fid].get("chunk_id")
-            }
-            chosen_fact_note_refs = {
-                _normalize_note_ref(nodes_by_id[fid].get("note_ref"))
-                for fid in chosen_facts
-                if _normalize_note_ref(nodes_by_id[fid].get("note_ref"))
-            }
+    def _fact_default_key(fid: str) -> tuple[int, int, int, str, str, str]:
+        attrs = nodes_by_id[fid]
+        return (
+            0 if attrs.get("metric_code") else 1,
+            0 if attrs.get("quality") in {"verified", "consistent"} else 1,
+            0 if attrs.get("note_ref") else 1,
+            str(attrs.get("statement") or ""),
+            str(attrs.get("metric_code") or ""),
+            fid,
+        )
 
-            def _chunk_priority_key(cid: str) -> tuple[int, int, str]:
-                attrs = nodes_by_id[cid]
-                note_ref = _normalize_note_ref(attrs.get("note_ref"))
-                if note_ref and note_ref in chosen_fact_note_refs:
-                    prio = 0
-                elif cid in chosen_fact_chunk_ids:
-                    prio = 1
-                elif note_ref:
-                    prio = 2
-                else:
-                    prio = 3
-                return (prio, int(attrs.get("page") or 0), cid)
+    meta = report_ids + company_ids + period_ids
+    ordered = meta[:clamped]
+    rem = clamped - len(ordered)
+    if rem <= 0:
+        return ordered
 
-            prioritized_chunks = sorted(chunk_ids, key=_chunk_priority_key)
-            ordered.extend(chosen_facts)
-            ordered.extend(prioritized_chunks[:chunk_budget])
+    if len(metric_ids) + len(fact_ids) + len(chunk_ids) <= rem:
+        ordered.extend(metric_ids)
+        ordered.extend(sorted(fact_ids, key=_fact_default_key))
+        ordered.extend(sorted(chunk_ids, key=_chunk_default_key))
+        if len(ordered) < clamped and other_ids:
+            ordered.extend(other_ids[: clamped - len(ordered)])
+        return ordered
+
+    if fact_ids or chunk_ids:
+        metric_cap = (
+            max(12, rem // 4)
+            if rem >= 32
+            else max(1, rem // 4 if rem >= 4 else rem)
+        )
+        metric_budget = min(len(metric_ids), metric_cap)
+    else:
+        metric_budget = min(len(metric_ids), rem)
+
+    chosen_metrics = list(metric_ids[:metric_budget])
+    chosen_metric_set = set(chosen_metrics)
+    after_metrics = rem - len(chosen_metrics)
+
+    if fact_ids and chunk_ids:
+        if len(fact_ids) + len(chunk_ids) <= after_metrics:
+            fact_budget = len(fact_ids)
+            chunk_budget = len(chunk_ids)
         else:
-            tail = fact_ids if fact_ids else sorted(chunk_ids, key=_chunk_default_key)
-            ordered.extend(tail[:rem])
+            chunk_budget = (
+                min(len(chunk_ids), max(10, after_metrics // 4))
+                if after_metrics >= 20
+                else min(len(chunk_ids), after_metrics // 3)
+            )
+            fact_budget = min(len(fact_ids), after_metrics - chunk_budget)
+            leftover = after_metrics - fact_budget - chunk_budget
+            if leftover > 0:
+                extra_chunks = min(len(chunk_ids) - chunk_budget, leftover)
+                chunk_budget += extra_chunks
+                leftover -= extra_chunks
+            if leftover > 0 and len(chosen_metrics) < len(metric_ids):
+                extra_metrics = min(len(metric_ids) - len(chosen_metrics), leftover)
+                chosen_metrics.extend(metric_ids[len(chosen_metrics) : len(chosen_metrics) + extra_metrics])
+                chosen_metric_set = set(chosen_metrics)
+    elif fact_ids:
+        fact_budget = min(len(fact_ids), after_metrics)
+        chunk_budget = 0
+    else:
+        fact_budget = 0
+        chunk_budget = min(len(chunk_ids), after_metrics)
+
+    chosen_facts: list[str] = []
+    if fact_budget > 0:
+        ranked_facts = sorted(
+            fact_ids,
+            key=lambda fid: (
+                0
+                if f"metric:{str(nodes_by_id[fid].get('metric') or '').casefold()}"
+                in chosen_metric_set
+                else 1,
+                *_fact_default_key(fid),
+            ),
+        )
+        picked: set[str] = set()
+        covered_metrics: set[str] = set()
+        for fid in ranked_facts:
+            if len(chosen_facts) >= fact_budget:
+                break
+            mid = f"metric:{str(nodes_by_id[fid].get('metric') or '').casefold()}"
+            if mid in chosen_metric_set and mid not in covered_metrics:
+                chosen_facts.append(fid)
+                picked.add(fid)
+                covered_metrics.add(mid)
+        if len(chosen_facts) < fact_budget:
+            for fid in ranked_facts:
+                if fid in picked:
+                    continue
+                chosen_facts.append(fid)
+                if len(chosen_facts) >= fact_budget:
+                    break
+
+    chosen_chunks: list[str] = []
+    if chunk_budget > 0:
+        chosen_fact_chunk_ids = {
+            nodes_by_id[fid].get("chunk_id")
+            for fid in chosen_facts
+            if nodes_by_id[fid].get("chunk_id")
+        }
+        chosen_fact_note_refs = {
+            _normalize_note_ref(nodes_by_id[fid].get("note_ref"))
+            for fid in chosen_facts
+            if _normalize_note_ref(nodes_by_id[fid].get("note_ref"))
+        }
+
+        def _chunk_priority_key(cid: str) -> tuple[int, int, str]:
+            attrs = nodes_by_id[cid]
+            note_ref = _normalize_note_ref(attrs.get("note_ref"))
+            if note_ref and note_ref in chosen_fact_note_refs:
+                prio = 0
+            elif cid in chosen_fact_chunk_ids:
+                prio = 1
+            elif note_ref:
+                prio = 2
+            else:
+                prio = 3
+            return (prio, int(attrs.get("page") or 0), cid)
+
+        chosen_chunks = sorted(chunk_ids, key=_chunk_priority_key)[:chunk_budget]
+
+    ordered.extend(chosen_metrics)
+    ordered.extend(chosen_facts)
+    ordered.extend(chosen_chunks)
 
     if len(ordered) < clamped and other_ids:
         ordered.extend(other_ids[: clamped - len(ordered)])

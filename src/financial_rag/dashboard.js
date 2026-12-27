@@ -322,6 +322,9 @@
       return;
     }
     await showReport();
+    if (el('tab-graph')?.classList.contains('active')) {
+      loadGraph().catch((e) => (el('graphInfo').textContent = e.message));
+    }
   }
 
   async function refreshDocs(preferredId = null) {
@@ -1253,27 +1256,44 @@
 
   async function loadGraph() {
     const id = el('docs').value;
-    if (!id || id === ALL_DOCS_VALUE) return;
-    const g = await request(`/documents/${encodeURIComponent(id)}/graph?limit=250`);
-    graphState = {
-      ...graphState,
-      nodes: g.nodes,
-      edges: g.edges,
-      positions: {},
-      bounds: null,
-      hiddenKinds: new Set(),
-      panX: 0,
-      panY: 0,
-      scale: 1,
-      selected: null,
-    };
-    el('graphDetail').replaceChildren();
-    renderGraphFilters();
-    layoutGraph();
-    fitGraphView();
-    const truncNote = g.truncated ? ' (ưu tiên khung tri thức & fact đã liên kết)' : '';
-    el('graphInfo').textContent = `${g.nodes.length}/${g.total_nodes} node · ${g.edges.length} cạnh${truncNote} — kéo để di chuyển, cuộn để zoom, bấm chip để ẩn/hiện lớp, bấm node để xem chi tiết.`;
-    drawGraph();
+    if (!id || id === ALL_DOCS_VALUE) {
+      el('graphInfo').textContent = 'Hãy chọn một báo cáo cụ thể ở danh sách bên trái (không chọn "Tất cả báo cáo") để xem Knowledge Graph.';
+      return;
+    }
+    const loadBtn = el('loadGraphBtn');
+    const prevLabel = loadBtn ? loadBtn.textContent : 'Tải đồ thị';
+    if (loadBtn) {
+      loadBtn.disabled = true;
+      loadBtn.textContent = 'Đang tải…';
+    }
+    el('graphInfo').textContent = 'Đang tải Knowledge Graph…';
+    try {
+      const g = await request(`/documents/${encodeURIComponent(id)}/graph?limit=250`);
+      graphState = {
+        ...graphState,
+        nodes: g.nodes,
+        edges: g.edges,
+        positions: {},
+        bounds: null,
+        hiddenKinds: new Set(),
+        panX: 0,
+        panY: 0,
+        scale: 1,
+        selected: null,
+      };
+      el('graphDetail').replaceChildren();
+      renderGraphFilters();
+      layoutGraph();
+      fitGraphView();
+      const truncNote = g.truncated ? ' (ưu tiên khung tri thức & fact đã liên kết)' : '';
+      el('graphInfo').textContent = `${g.nodes.length}/${g.total_nodes} node · ${g.edges.length} cạnh${truncNote} — kéo để di chuyển, cuộn để zoom, bấm chip để ẩn/hiện lớp, bấm node để xem chi tiết.`;
+      drawGraph();
+    } finally {
+      if (loadBtn) {
+        loadBtn.disabled = false;
+        loadBtn.textContent = prevLabel;
+      }
+    }
   }
 
   el('loadGraphBtn').onclick = () => loadGraph().catch((e) => (el('graphInfo').textContent = e.message));

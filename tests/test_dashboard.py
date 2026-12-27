@@ -739,3 +739,157 @@ def test_export_document_graph_prioritizes_semantic_nodes_over_chunks(tmp_path):
     assert "mc-090" in node_ids2
 
 
+def test_export_document_graph_caps_noisy_metrics_and_keeps_connected_facts(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from financial_rag import api
+    from financial_rag.graph import KnowledgeGraph
+    from financial_rag.models import Chunk, Document, FinancialFact
+
+    graph = KnowledgeGraph(tmp_path / "graph_noisy.json")
+    doc = Document(
+        id="doc-noisy-metrics",
+        source=str(tmp_path / "nhh.pdf"),
+        name="nhh.pdf",
+        ticker="NHH",
+        year=2026,
+        pages=[],
+        scope="consolidated",
+    )
+
+    chunks = [
+        Chunk(
+            id=f"nc-{i:03d}",
+            document_id=doc.id,
+            source=doc.source,
+            page=i // 3 + 1,
+            text=f"Nội dung trang {i}",
+            note_ref="V.01" if i == 5 else None,
+        )
+        for i in range(150)
+    ]
+
+    standard_names = [
+        "Doanh thu thuần",
+        "Tổng tài sản",
+        "Tài sản ngắn hạn",
+        "Tài sản dài hạn",
+        "Nợ phải trả",
+        "Vốn chủ sở hữu",
+        "Lợi nhuận gộp",
+        "Lợi nhuận trước thuế",
+        "Lợi nhuận sau thuế",
+        "Hàng tồn kho",
+    ]
+    facts: list[FinancialFact] = []
+    # 30 high-quality standard / coded metrics
+    for i in range(30):
+        name = standard_names[i] if i < len(standard_names) else f"Chỉ tiêu chuẩn {i}"
+        facts.append(
+            FinancialFact(
+                id=f"sf-{i:03d}",
+                document_id=doc.id,
+                chunk_id=f"nc-{i % 150:03d}",
+                source=doc.source,
+                page=i % 20 + 1,
+                metric=name,
+                metric_code=str(100 + i),
+                statement="balance",
+                value=float(1000 + i),
+                raw_value=str(1000 + i),
+                unit="VND",
+                period=2026,
+                period_label="2026-06-30",
+                period_kind="instant",
+                scope="consolidated",
+                confidence=0.95,
+                quality="verified",
+                note_ref="V.01" if i == 0 else None,
+            )
+        )
+    # 190 noisy non-code metrics (e.g. "STAT", "Hải Dương", table header fragments)
+    for i in range(190):
+        noisy_name = "STAT" if i == 0 else ("Hải Dương" if i == 1 else f"Noisy Header {i}")
+        facts.append(
+            FinancialFact(
+                id=f"nf-{i:03d}",
+                document_id=doc.id,
+                chunk_id=f"nc-{(30 + i) % 150:03d}",
+                source=doc.source,
+                page=i % 40 + 1,
+                metric=noisy_name,
+                metric_code=None,
+                statement="unknown",
+                value=float(i),
+                raw_value=str(i),
+                unit="",
+                period=2026,
+                period_label="2026",
+                period_kind="year",
+                scope="consolidated",
+                confidence=0.5,
+                quality="unverified",
+            )
+        )
+    # Add extra facts linked to standard metrics to reach 300 facts total
+    for i in range(80):
+        name = standard_names[i % len(standard_names)]
+        facts.append(
+            FinancialFact(
+                id=f"ef-{i:03d}",
+                document_id=doc.id,
+                chunk_id=f"nc-{(i * 2) % 150:03d}",
+                source=doc.source,
+                page=i % 15 + 1,
+                metric=name,
+                metric_code=str(100 + (i % len(standard_names))),
+                statement="income",
+                value=float(5000 + i),
+                raw_value=str(5000 + i),
+                unit="VND",
+                period=2026,
+                period_label="2026-Q2",
+                period_kind="quarter",
+                scope="consolidated",
+                confidence=0.92,
+                quality="consistent",
+            )
+        )
+
+    graph.add_document(doc, chunks, facts)
+    res = graph.export_document(doc.id, limit=250)
+    assert res is not None
+    assert res["truncated"] is True
+    assert len(res["nodes"]) == 250
+
+    kinds = [n["kind"] for n in res["nodes"]]
+    assert set(kinds) == {"Report", "Company", "Period", "Metric", "Fact", "Chunk"}
+    assert kinds.count("Metric") <= 70
+    assert kinds.count("Fact") > 50
+    assert kinds.count("Chunk") >= 10
+
+    metric_names = {n.get("name") for n in res["nodes"] if n["kind"] == "Metric"}
+    assert "Doanh thu thuần" in metric_names
+    assert "Tổng tài sản" in metric_names
+
+    edge_relations = {e.get("relation") for e in res["edges"]}
+    assert "HAS_FACT" in edge_relations
+    assert "MEASURES" in edge_relations
+
+    # Verify cache-busting query versions and no-store headers on static assets.
+    client = TestClient(api.app)
+    home_resp = client.get("/")
+    assert home_resp.status_code == 200
+    assert "/assets/dashboard.js?v=" in home_resp.text
+    assert "/assets/styles.css?v=" in home_resp.text
+    assert home_resp.headers.get("cache-control") == "no-store"
+
+    js_resp = client.get("/assets/dashboard.js")
+    assert js_resp.status_code == 200
+    assert js_resp.headers.get("cache-control") == "no-store"
+    css_resp = client.get("/assets/styles.css")
+    assert css_resp.status_code == 200
+    assert css_resp.headers.get("cache-control") == "no-store"
+
+
+

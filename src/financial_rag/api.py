@@ -319,17 +319,31 @@ def timeseries(
 
 @app.get("/", response_class=HTMLResponse)
 def home():
-    return (Path(__file__).parent / "app.html").read_text(encoding="utf-8")
+    base_dir = Path(__file__).parent
+    html = (base_dir / "app.html").read_text(encoding="utf-8")
+    js_ver = (base_dir / "dashboard.js").stat().st_mtime_ns
+    css_ver = (base_dir / "styles.css").stat().st_mtime_ns
+    html = html.replace("/assets/dashboard.js", f"/assets/dashboard.js?v={js_ver}")
+    html = html.replace("/assets/styles.css", f"/assets/styles.css?v={css_ver}")
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/assets/dashboard.js")
 def dashboard_asset():
-    return FileResponse(Path(__file__).parent / "dashboard.js", media_type="text/javascript")
+    return FileResponse(
+        Path(__file__).parent / "dashboard.js",
+        media_type="text/javascript",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/assets/styles.css")
 def styles_asset():
-    return FileResponse(Path(__file__).parent / "styles.css", media_type="text/css")
+    return FileResponse(
+        Path(__file__).parent / "styles.css",
+        media_type="text/css",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/documents")
