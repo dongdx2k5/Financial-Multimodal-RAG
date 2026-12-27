@@ -55,7 +55,21 @@
   let colabReady = false;
   let userToggledUseColab = false;
   let viewerState = { docId: null, page: 1, maxPages: 1, chunkId: null, factId: null, zoom: 100 };
-  let graphState = { nodes: [], edges: [], positions: {}, panX: 0, panY: 0, scale: 1, dragging: false, lastX: 0, lastY: 0, selected: null };
+  let graphState = {
+    nodes: [],
+    edges: [],
+    positions: {},
+    bounds: null,
+    hiddenKinds: new Set(),
+    panX: 0,
+    panY: 0,
+    scale: 1,
+    dragging: false,
+    dragMoved: false,
+    lastX: 0,
+    lastY: 0,
+    selected: null,
+  };
   const chatHistoryByDoc = new Map();
 
   async function request(url, options) {
@@ -282,7 +296,19 @@
     if (!id) return;
     el('docs').value = id;
     renderDocList(id);
-    graphState = { ...graphState, nodes: [], edges: [], selected: null };
+    graphState = {
+      ...graphState,
+      nodes: [],
+      edges: [],
+      positions: {},
+      bounds: null,
+      hiddenKinds: new Set(),
+      selected: null,
+    };
+    const filtersEl = el('graphFilters');
+    if (filtersEl) filtersEl.replaceChildren();
+    const graphDetailEl = el('graphDetail');
+    if (graphDetailEl) graphDetailEl.replaceChildren();
     el('answer').textContent = '';
     el('mode').textContent = '';
     el('warnings').replaceChildren();
@@ -336,9 +362,19 @@
       el('pageIndicator').textContent = 'Trang -';
       el('viewerTitle').textContent =
         'Bấm trích dẫn [1] hoặc nút "Xem nguồn" để mở trang PDF và tô sáng vùng bằng chứng màu cam.';
-      graphState = { ...graphState, nodes: [], edges: [], selected: null };
+      graphState = {
+        ...graphState,
+        nodes: [],
+        edges: [],
+        positions: {},
+        bounds: null,
+        hiddenKinds: new Set(),
+        selected: null,
+      };
       drawGraph();
       el('graphInfo').textContent = 'Chọn báo cáo và nhấn Tải đồ thị để khám phá nút và liên kết.';
+      const filtersEl = el('graphFilters');
+      if (filtersEl) filtersEl.replaceChildren();
       el('graphDetail').replaceChildren();
     }
   }
@@ -885,31 +921,247 @@
   };
 
   // ---- Interactive Canvas Knowledge Graph ----
+  const GRAPH_CANVAS_HEIGHT = 520;
+  const GRAPH_KIND_ORDER = ['Report', 'Company', 'Period', 'Metric', 'Fact', 'Chunk'];
+  const GRAPH_COLORS = {
+    Report: '#0b6e75',
+    Company: '#e66a15',
+    Period: '#0284c7',
+    Metric: '#7c3aed',
+    Fact: '#16a34a',
+    Chunk: '#64748b',
+  };
+
+  function graphNodeLabel(n, maxLen = 24) {
+    if (!n) return '';
+    let raw = n.name || n.metric || n.ticker || (n.year ? String(n.year) : '') || n.id || '';
+    if (n.kind === 'Fact' && n.metric) {
+      raw = n.metric_code ? `${n.metric_code}: ${n.metric}` : n.metric;
+    } else if (n.kind === 'Chunk') {
+      raw = n.note_ref ? `Note ${n.note_ref} (tr.${n.page || '?'})` : `Trang ${n.page || '?'}`;
+    } else if (n.kind === 'Period' && n.year) {
+      raw = `Năm ${n.year}`;
+    }
+    raw = String(raw);
+    return raw.length > maxLen ? `${raw.slice(0, maxLen - 1)}…` : raw;
+  }
+
+  function graphNodeRadius(n) {
+    if (n.kind === 'Report') return 14;
+    if (n.kind === 'Company' || n.kind === 'Period') return 11;
+    if (n.kind === 'Metric') return 9;
+    if (n.kind === 'Fact') return 6;
+    return 5;
+  }
+
+  function layoutGraph() {
+    const visibleNodes = graphState.nodes.filter((n) => !graphState.hiddenKinds.has(n.kind || 'Chunk'));
+    const buckets = { Company: [], Period: [], Report: [], Metric: [], Fact: [], Chunk: [] };
+    for (const n of visibleNodes) {
+      const k = n.kind || 'Chunk';
+      if (!buckets[k]) buckets[k] = [];
+      buckets[k].push(n);
+    }
+
+    const positions = {};
+    let cursorX = 70;
+    const targetColHeight = 460;
+
+    // Column 0: Company (upper half) and Period (lower half)
+    const hasMetaCol = buckets.Company.length || buckets.Period.length;
+    if (hasMetaCol) {
+      buckets.Company.forEach((n, idx) => {
+        const y = ((idx + 1) / (buckets.Company.length + 1)) * (targetColHeight * 0.45) + 25;
+        positions[n.id] = { x: cursorX, y };
+      });
+      buckets.Period.forEach((n, idx) => {
+        const y = targetColHeight * 0.52 + ((idx + 1) / (buckets.Period.length + 1)) * (targetColHeight * 0.45) + 25;
+        positions[n.id] = { x: cursorX, y };
+      });
+      cursorX += 170;
+    }
+
+    // Column 1: Report
+    if (buckets.Report.length) {
+      buckets.Report.forEach((n, idx) => {
+        const y = ((idx + 1) / (buckets.Report.length + 1)) * targetColHeight + 30;
+        positions[n.id] = { x: cursorX, y };
+      });
+      cursorX += 190;
+    }
+
+    function placeWrappedColumn(items, minGap, colSpacing, startX, extraPadAfter) {
+      if (!items.length) return startX;
+      const maxPerCol = Math.max(8, Math.floor(targetColHeight / minGap));
+      const numCols = Math.ceil(items.length / maxPerCol);
+      const perCol = Math.ceil(items.length / numCols);
+      items.forEach((n, idx) => {
+        const col = Math.floor(idx / perCol);
+        const row = idx % perCol;
+        const rowsInCol = Math.min(perCol, items.length - col * perCol);
+        const colSpan = Math.max(0, (rowsInCol - 1) * minGap);
+        const yStart = 30 + (targetColHeight - colSpan) / 2;
+        positions[n.id] = {
+          x: startX + col * colSpacing,
+          y: yStart + row * minGap,
+        };
+      });
+      return startX + (numCols - 1) * colSpacing + extraPadAfter;
+    }
+
+    // Column 2: Metric (wider spacing so metric labels stay legible)
+    cursorX = placeWrappedColumn(buckets.Metric, 26, 160, cursorX, 175);
+
+    // Order Facts near their linked Metric Y position when available
+    const factMetricY = new Map();
+    const metricPosById = new Map();
+    for (const m of buckets.Metric) {
+      if (positions[m.id]) metricPosById.set(m.id, positions[m.id].y);
+    }
+    for (const e of graphState.edges) {
+      if (e.relation === 'MEASURES' && metricPosById.has(e.target)) {
+        factMetricY.set(e.source, metricPosById.get(e.target));
+      }
+    }
+    buckets.Fact.sort((a, b) => {
+      const ya = factMetricY.has(a.id) ? factMetricY.get(a.id) : 1e9;
+      const yb = factMetricY.has(b.id) ? factMetricY.get(b.id) : 1e9;
+      if (ya !== yb) return ya - yb;
+      return String(a.id).localeCompare(String(b.id));
+    });
+
+    // Column 3: Fact
+    cursorX = placeWrappedColumn(buckets.Fact, 18, 36, cursorX, 110);
+
+    // Column 4: Chunk
+    placeWrappedColumn(buckets.Chunk, 18, 36, cursorX, 80);
+
+    // Compute any unexpected node kinds
+    for (const [kind, items] of Object.entries(buckets)) {
+      if (GRAPH_KIND_ORDER.includes(kind) || !items.length) continue;
+      cursorX = placeWrappedColumn(items, 22, 60, cursorX, 80);
+    }
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const n of visibleNodes) {
+      const p = positions[n.id];
+      if (!p) continue;
+      const padRight = n.kind === 'Metric' || n.kind === 'Report' || n.kind === 'Company' || n.kind === 'Period' ? 120 : 20;
+      minX = Math.min(minX, p.x - 24);
+      maxX = Math.max(maxX, p.x + padRight);
+      minY = Math.min(minY, p.y - 24);
+      maxY = Math.max(maxY, p.y + 24);
+    }
+    graphState.positions = positions;
+    graphState.bounds = Number.isFinite(minX) ? { minX, maxX, minY, maxY } : null;
+  }
+
+  function fitGraphView() {
+    const canvas = el('graphCanvas');
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(400, rect.width || 620);
+    const h = GRAPH_CANVAS_HEIGHT;
+    const b = graphState.bounds;
+    if (!b) {
+      graphState.panX = 0;
+      graphState.panY = 0;
+      graphState.scale = 1;
+      return;
+    }
+    const bw = Math.max(100, b.maxX - b.minX);
+    const bh = Math.max(100, b.maxY - b.minY);
+    const pad = 28;
+    const scale = Math.min(1.6, Math.max(0.3, Math.min((w - pad * 2) / bw, (h - pad * 2) / bh)));
+    graphState.scale = scale;
+    graphState.panX = (w - bw * scale) / 2 - b.minX * scale;
+    graphState.panY = (h - bh * scale) / 2 - b.minY * scale;
+  }
+
+  function renderGraphFilters() {
+    const container = el('graphFilters');
+    if (!container) return;
+    container.replaceChildren();
+    if (!graphState.nodes.length) return;
+    const counts = {};
+    for (const n of graphState.nodes) {
+      const k = n.kind || 'Chunk';
+      counts[k] = (counts[k] || 0) + 1;
+    }
+    const kinds = [
+      ...GRAPH_KIND_ORDER.filter((k) => counts[k]),
+      ...Object.keys(counts).filter((k) => !GRAPH_KIND_ORDER.includes(k)).sort(),
+    ];
+    for (const kind of kinds) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = `graph-chip${graphState.hiddenKinds.has(kind) ? ' is-off' : ''}`;
+      const dot = document.createElement('span');
+      dot.className = 'graph-dot';
+      dot.style.background = GRAPH_COLORS[kind] || '#475569';
+      chip.append(dot, document.createTextNode(`${kind} (${counts[kind]})`));
+      chip.onclick = () => {
+        if (graphState.hiddenKinds.has(kind)) {
+          graphState.hiddenKinds.delete(kind);
+        } else {
+          graphState.hiddenKinds.add(kind);
+          const selNode = graphState.nodes.find((n) => n.id === graphState.selected);
+          if (selNode && (selNode.kind || 'Chunk') === kind) {
+            graphState.selected = null;
+            el('graphDetail').replaceChildren();
+          }
+        }
+        renderGraphFilters();
+        layoutGraph();
+        fitGraphView();
+        drawGraph();
+      };
+      container.append(chip);
+    }
+  }
+
   function drawGraph() {
     const canvas = el('graphCanvas');
     const ctx = canvas.getContext('2d');
     const rect = canvas.getBoundingClientRect();
-    canvas.width = Math.max(400, rect.width || 600);
-    canvas.height = 420;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const cssW = Math.max(400, rect.width || 620);
+    const cssH = GRAPH_CANVAS_HEIGHT;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
     if (!graphState.nodes.length) return;
+
+    const visibleNodes = graphState.nodes.filter((n) => !graphState.hiddenKinds.has(n.kind || 'Chunk'));
+    const visibleIds = new Set(visibleNodes.map((n) => n.id));
+    const visibleEdges = graphState.edges.filter((e) => visibleIds.has(e.source) && visibleIds.has(e.target));
+
+    const selectedId = graphState.selected && visibleIds.has(graphState.selected) ? graphState.selected : null;
+    const neighborIds = new Set();
+    const connectedEdges = [];
+    if (selectedId) {
+      neighborIds.add(selectedId);
+      for (const e of visibleEdges) {
+        if (e.source === selectedId || e.target === selectedId) {
+          neighborIds.add(e.source);
+          neighborIds.add(e.target);
+          connectedEdges.push(e);
+        }
+      }
+    }
 
     ctx.save();
     ctx.translate(graphState.panX, graphState.panY);
     ctx.scale(graphState.scale, graphState.scale);
 
-    const colors = {
-      Report: '#0b6e75',
-      Company: '#e66a15',
-      Period: '#0284c7',
-      Metric: '#7c3aed',
-      Fact: '#16a34a',
-      Chunk: '#64748b',
-    };
-
-    ctx.strokeStyle = '#cbd5e1';
+    // Base / dimmed edges
     ctx.lineWidth = 1;
-    for (const e of graphState.edges) {
+    ctx.strokeStyle = selectedId ? 'rgba(148, 163, 184, 0.14)' : 'rgba(148, 163, 184, 0.32)';
+    for (const e of visibleEdges) {
+      if (selectedId && (e.source === selectedId || e.target === selectedId)) continue;
       const s = graphState.positions[e.source];
       const t = graphState.positions[e.target];
       if (!s || !t) continue;
@@ -919,59 +1171,135 @@
       ctx.stroke();
     }
 
-    for (const n of graphState.nodes) {
+    // Highlighted edges for selected node
+    if (selectedId) {
+      ctx.strokeStyle = '#0b6e75';
+      ctx.lineWidth = 1.8;
+      for (const e of connectedEdges) {
+        const s = graphState.positions[e.source];
+        const t = graphState.positions[e.target];
+        if (!s || !t) continue;
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y);
+        ctx.lineTo(t.x, t.y);
+        ctx.stroke();
+      }
+    }
+
+    // Nodes
+    for (const n of visibleNodes) {
       const p = graphState.positions[n.id];
       if (!p) continue;
-      const r = n.kind === 'Report' ? 13 : n.kind === 'Metric' ? 9 : 6;
+      const r = graphNodeRadius(n);
+      const isHighlighted = !selectedId || neighborIds.has(n.id);
+      ctx.globalAlpha = isHighlighted ? 1 : 0.25;
       ctx.beginPath();
       ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
-      ctx.fillStyle = colors[n.kind] || '#475569';
+      ctx.fillStyle = GRAPH_COLORS[n.kind] || '#475569';
       ctx.fill();
-      if (graphState.selected === n.id) {
+      if (selectedId === n.id) {
         ctx.strokeStyle = '#0f172a';
         ctx.lineWidth = 2.5;
         ctx.stroke();
       }
-      if (n.kind === 'Report' || n.kind === 'Metric' || n.kind === 'Company') {
+      const showLabel =
+        n.kind === 'Report' ||
+        n.kind === 'Metric' ||
+        n.kind === 'Company' ||
+        n.kind === 'Period' ||
+        (selectedId && neighborIds.has(n.id));
+      if (showLabel) {
         ctx.fillStyle = '#0f2537';
-        ctx.font = '11px system-ui';
-        ctx.fillText((n.name || n.ticker || n.id).slice(0, 22), p.x + r + 4, p.y + 4);
+        ctx.font = selectedId === n.id ? '600 11px system-ui' : '11px system-ui';
+        ctx.fillText(graphNodeLabel(n, n.kind === 'Metric' ? 22 : 24), p.x + r + 4, p.y + 4);
       }
     }
+    ctx.globalAlpha = 1;
+
+    // Relation badges for selected node edges (capped to avoid clutter)
+    if (selectedId && connectedEdges.length <= 25) {
+      ctx.font = '10px system-ui';
+      connectedEdges.slice(0, 18).forEach((e) => {
+        if (!e.relation) return;
+        const s = graphState.positions[e.source];
+        const t = graphState.positions[e.target];
+        if (!s || !t) return;
+        const mx = (s.x + t.x) / 2;
+        const my = (s.y + t.y) / 2;
+        const tw = ctx.measureText(e.relation).width;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+        ctx.fillRect(mx - tw / 2 - 3, my - 7, tw + 6, 13);
+        ctx.fillStyle = '#0b6e75';
+        ctx.fillText(e.relation, mx - tw / 2, my + 3);
+      });
+    }
+
     ctx.restore();
+  }
+
+  function zoomGraphAt(clientX, clientY, factor) {
+    if (!graphState.nodes.length) return;
+    const rect = el('graphCanvas').getBoundingClientRect();
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    const nextScale = Math.min(4.0, Math.max(0.3, graphState.scale * factor));
+    const worldX = (px - graphState.panX) / graphState.scale;
+    const worldY = (py - graphState.panY) / graphState.scale;
+    graphState.scale = nextScale;
+    graphState.panX = px - worldX * nextScale;
+    graphState.panY = py - worldY * nextScale;
+    drawGraph();
   }
 
   async function loadGraph() {
     const id = el('docs').value;
     if (!id || id === ALL_DOCS_VALUE) return;
-    const g = await request(`/documents/${encodeURIComponent(id)}/graph?limit=180`);
-    const canvas = el('graphCanvas');
-    const w = Math.max(520, canvas.getBoundingClientRect().width || 620);
-    const h = 420;
-    const layers = { Company: 0.1, Period: 0.1, Report: 0.28, Metric: 0.52, Fact: 0.72, Chunk: 0.9 };
-    const buckets = {};
-    for (const n of g.nodes) {
-      const k = n.kind || 'Chunk';
-      buckets[k] = buckets[k] || [];
-      buckets[k].push(n);
-    }
-    const positions = {};
-    for (const [kind, items] of Object.entries(buckets)) {
-      const x = (layers[kind] || 0.5) * w;
-      items.forEach((n, idx) => {
-        const y = ((idx + 1) / (items.length + 1)) * (h - 40) + 20;
-        positions[n.id] = { x, y };
-      });
-    }
-    graphState = { ...graphState, nodes: g.nodes, edges: g.edges, positions, panX: 0, panY: 0, scale: 1, selected: null };
-    el('graphInfo').textContent = `${g.nodes.length}/${g.total_nodes} node · ${g.edges.length} cạnh (kéo để di chuyển, bấm node để xem chi tiết).`;
+    const g = await request(`/documents/${encodeURIComponent(id)}/graph?limit=250`);
+    graphState = {
+      ...graphState,
+      nodes: g.nodes,
+      edges: g.edges,
+      positions: {},
+      bounds: null,
+      hiddenKinds: new Set(),
+      panX: 0,
+      panY: 0,
+      scale: 1,
+      selected: null,
+    };
+    el('graphDetail').replaceChildren();
+    renderGraphFilters();
+    layoutGraph();
+    fitGraphView();
+    const truncNote = g.truncated ? ' (ưu tiên khung tri thức & fact đã liên kết)' : '';
+    el('graphInfo').textContent = `${g.nodes.length}/${g.total_nodes} node · ${g.edges.length} cạnh${truncNote} — kéo để di chuyển, cuộn để zoom, bấm chip để ẩn/hiện lớp, bấm node để xem chi tiết.`;
     drawGraph();
   }
 
   el('loadGraphBtn').onclick = () => loadGraph().catch((e) => (el('graphInfo').textContent = e.message));
+  el('graphZoomInBtn')?.addEventListener('click', () => {
+    const rect = el('graphCanvas').getBoundingClientRect();
+    zoomGraphAt(rect.left + rect.width / 2, rect.top + rect.height / 2, 1.25);
+  });
+  el('graphZoomOutBtn')?.addEventListener('click', () => {
+    const rect = el('graphCanvas').getBoundingClientRect();
+    zoomGraphAt(rect.left + rect.width / 2, rect.top + rect.height / 2, 0.8);
+  });
+  el('graphResetBtn')?.addEventListener('click', () => {
+    if (!graphState.nodes.length) return;
+    fitGraphView();
+    drawGraph();
+  });
+
+  el('graphCanvas').addEventListener('wheel', (ev) => {
+    if (!graphState.nodes.length) return;
+    ev.preventDefault();
+    zoomGraphAt(ev.clientX, ev.clientY, ev.deltaY < 0 ? 1.15 : 0.87);
+  }, { passive: false });
 
   el('graphCanvas').addEventListener('mousedown', (ev) => {
     graphState.dragging = true;
+    graphState.dragMoved = false;
     graphState.lastX = ev.clientX;
     graphState.lastY = ev.clientY;
   });
@@ -980,19 +1308,27 @@
   });
   window.addEventListener('mousemove', (ev) => {
     if (!graphState.dragging) return;
-    graphState.panX += ev.clientX - graphState.lastX;
-    graphState.panY += ev.clientY - graphState.lastY;
+    const dx = ev.clientX - graphState.lastX;
+    const dy = ev.clientY - graphState.lastY;
+    if (Math.hypot(dx, dy) > 2) graphState.dragMoved = true;
+    graphState.panX += dx;
+    graphState.panY += dy;
     graphState.lastX = ev.clientX;
     graphState.lastY = ev.clientY;
     drawGraph();
   });
   el('graphCanvas').addEventListener('click', (ev) => {
+    if (graphState.dragMoved) {
+      graphState.dragMoved = false;
+      return;
+    }
     const rect = el('graphCanvas').getBoundingClientRect();
     const cx = (ev.clientX - rect.left - graphState.panX) / graphState.scale;
     const cy = (ev.clientY - rect.top - graphState.panY) / graphState.scale;
     let best = null;
-    let bestDist = 18;
+    let bestDist = 18 / Math.max(0.5, graphState.scale);
     for (const n of graphState.nodes) {
+      if (graphState.hiddenKinds.has(n.kind || 'Chunk')) continue;
       const p = graphState.positions[n.id];
       if (!p) continue;
       const dist = Math.hypot(p.x - cx, p.y - cy);
@@ -1003,15 +1339,46 @@
     }
     const detail = el('graphDetail');
     detail.replaceChildren();
-    if (!best) return;
+    if (!best) {
+      if (graphState.selected) {
+        graphState.selected = null;
+        drawGraph();
+      }
+      return;
+    }
     graphState.selected = best.id;
     drawGraph();
-    detail.append(make('strong', `${best.kind}: ${best.name || best.metric || best.ticker || best.id}`));
-    if (best.raw_value) detail.append(make('p', `Giá trị: ${best.raw_value} ${best.unit || ''} (${best.period_label || ''})`));
-    if (best.text) detail.append(make('pre', best.text.slice(0, 240), 'status-pre'));
-    if (best.page && el('docs').value) {
-      detail.append(sourceButton(el('docs').value, best.page, best.chunk_id || best.id, best.bbox, `Mở trang ${best.page}`));
+    const card = document.createElement('div');
+    card.className = 'graph-detail-card';
+    card.append(make('strong', `${best.kind}: ${best.name || best.metric || best.ticker || (best.year ? `Năm ${best.year}` : '') || best.id}`));
+    if (best.raw_value) {
+      card.append(make('p', `Giá trị: ${best.raw_value} ${best.unit || ''} (${best.period_label || ''})`));
     }
+    if (best.quality) {
+      card.append(make('p', `Chất lượng: ${best.quality}${best.note_ref ? ` · Thuyết minh: ${best.note_ref}` : ''}`));
+    }
+    if (best.text) card.append(make('pre', best.text.slice(0, 320), 'status-pre'));
+
+    const nodeById = new Map(graphState.nodes.map((n) => [n.id, n]));
+    const rels = graphState.edges.filter((e) => e.source === best.id || e.target === best.id).slice(0, 8);
+    if (rels.length) {
+      const ul = document.createElement('ul');
+      ul.className = 'graph-rel-list';
+      rels.forEach((e) => {
+        const isOut = e.source === best.id;
+        const other = nodeById.get(isOut ? e.target : e.source);
+        const otherLabel = other ? `${other.kind}: ${graphNodeLabel(other, 32)}` : (isOut ? e.target : e.source);
+        const text = isOut ? `${e.relation || 'LINK'} → ${otherLabel}` : `← ${e.relation || 'LINK'} từ ${otherLabel}`;
+        ul.append(make('li', text));
+      });
+      card.append(ul);
+    }
+    if (best.page && el('docs').value) {
+      const btn = sourceButton(el('docs').value, best.page, best.chunk_id || best.id, best.bbox, `Mở trang ${best.page}`);
+      btn.style.marginTop = '8px';
+      card.append(btn);
+    }
+    detail.append(card);
   });
 
   // Boot

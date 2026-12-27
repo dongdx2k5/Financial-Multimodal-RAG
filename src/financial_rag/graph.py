@@ -100,6 +100,109 @@ def extract_metric_hierarchy_edges(
     return edges
 
 
+def select_document_graph_nodes(
+    document_id: str, nodes_by_id: dict[str, dict[str, Any]], limit: int
+) -> list[str]:
+    """Select document graph node IDs prioritizing semantic backbone over raw chunks."""
+    clamped = min(max(limit, 1), 1000)
+    report_ids = [document_id] if document_id in nodes_by_id else []
+    company_ids: list[str] = []
+    period_ids: list[str] = []
+    metric_ids: list[str] = []
+    fact_ids: list[str] = []
+    chunk_ids: list[str] = []
+    other_ids: list[str] = []
+
+    for nid, attrs in nodes_by_id.items():
+        if nid == document_id:
+            continue
+        kind = attrs.get("kind", "")
+        if kind == "Company":
+            company_ids.append(nid)
+        elif kind == "Period":
+            period_ids.append(nid)
+        elif kind == "Metric":
+            metric_ids.append(nid)
+        elif kind == "Fact":
+            fact_ids.append(nid)
+        elif kind == "Chunk":
+            chunk_ids.append(nid)
+        else:
+            other_ids.append(nid)
+
+    company_ids.sort()
+    period_ids.sort()
+    metric_ids.sort()
+    other_ids.sort()
+    fact_ids.sort(
+        key=lambda nid: (
+            0 if nodes_by_id[nid].get("quality") in {"verified", "consistent"} else 1,
+            0 if nodes_by_id[nid].get("note_ref") else 1,
+            str(nodes_by_id[nid].get("statement") or ""),
+            str(nodes_by_id[nid].get("metric_code") or ""),
+            nid,
+        )
+    )
+
+    backbone = report_ids + company_ids + period_ids + metric_ids
+    ordered = backbone[:clamped]
+    rem = clamped - len(ordered)
+
+    def _chunk_default_key(cid: str) -> tuple[int, int, str]:
+        attrs = nodes_by_id[cid]
+        return (0 if attrs.get("note_ref") else 1, int(attrs.get("page") or 0), cid)
+
+    if rem > 0:
+        if len(fact_ids) + len(chunk_ids) <= rem:
+            ordered.extend(fact_ids)
+            ordered.extend(sorted(chunk_ids, key=_chunk_default_key))
+        elif fact_ids and chunk_ids:
+            chunk_budget = (
+                min(len(chunk_ids), max(10, rem // 4))
+                if rem >= 20
+                else min(len(chunk_ids), rem // 3)
+            )
+            fact_budget = rem - chunk_budget
+            if len(fact_ids) < fact_budget:
+                fact_budget = len(fact_ids)
+                chunk_budget = min(len(chunk_ids), rem - fact_budget)
+            chosen_facts = fact_ids[:fact_budget]
+            chosen_fact_chunk_ids = {
+                nodes_by_id[fid].get("chunk_id")
+                for fid in chosen_facts
+                if nodes_by_id[fid].get("chunk_id")
+            }
+            chosen_fact_note_refs = {
+                _normalize_note_ref(nodes_by_id[fid].get("note_ref"))
+                for fid in chosen_facts
+                if _normalize_note_ref(nodes_by_id[fid].get("note_ref"))
+            }
+
+            def _chunk_priority_key(cid: str) -> tuple[int, int, str]:
+                attrs = nodes_by_id[cid]
+                note_ref = _normalize_note_ref(attrs.get("note_ref"))
+                if note_ref and note_ref in chosen_fact_note_refs:
+                    prio = 0
+                elif cid in chosen_fact_chunk_ids:
+                    prio = 1
+                elif note_ref:
+                    prio = 2
+                else:
+                    prio = 3
+                return (prio, int(attrs.get("page") or 0), cid)
+
+            prioritized_chunks = sorted(chunk_ids, key=_chunk_priority_key)
+            ordered.extend(chosen_facts)
+            ordered.extend(prioritized_chunks[:chunk_budget])
+        else:
+            tail = fact_ids if fact_ids else sorted(chunk_ids, key=_chunk_default_key)
+            ordered.extend(tail[:rem])
+
+    if len(ordered) < clamped and other_ids:
+        ordered.extend(other_ids[: clamped - len(ordered)])
+    return ordered
+
+
 class KnowledgeGraph:
     backend_name: str = "networkx"
 
@@ -577,15 +680,12 @@ class KnowledgeGraph:
             for neighbor in list(graph.successors(node)) + list(graph.predecessors(node)):
                 if graph.nodes[neighbor].get("kind") in {"Metric", "Company", "Period"}:
                     related.add(neighbor)
-        ordered = sorted(
-            related,
-            key=lambda node: (node != document_id, graph.nodes[node].get("kind", ""), node),
-        )
-        selected = set(ordered[: min(max(limit, 1), 1000)])
+        nodes_by_id = {node: dict(graph.nodes[node]) for node in related}
+        ordered = select_document_graph_nodes(document_id, nodes_by_id, limit)
+        selected = set(ordered)
         nodes = [
-            {"id": node, **{k: v for k, v in graph.nodes[node].items() if k != "source"}}
+            {"id": node, **{k: v for k, v in nodes_by_id[node].items() if k != "source"}}
             for node in ordered
-            if node in selected
         ]
         edges = [
             {"source": a, "target": b, **attrs}

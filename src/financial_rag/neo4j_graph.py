@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .graph import select_document_graph_nodes
 from .models import Chunk, Document, FinancialFact, GraphExport
 
 
@@ -719,15 +720,7 @@ class Neo4jKnowledgeGraph:
             ).data()
 
             all_props = {row["props"]["id"]: dict(row["props"]) for row in owned_rows}
-            ordered_ids = sorted(
-                all_props,
-                key=lambda nid: (
-                    nid != document_id,
-                    all_props[nid].get("kind", ""),
-                    nid,
-                ),
-            )
-            selected_ids = ordered_ids[:clamped]
+            selected_ids = select_document_graph_nodes(document_id, all_props, clamped)
             selected_set = set(selected_ids)
             nodes = [
                 {k: v for k, v in all_props[nid].items() if k != "source"}

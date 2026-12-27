@@ -608,3 +608,134 @@ def test_source_page_highlights_cell_fact_bbox_and_ui_exposes_tables_and_vi_pars
     assert "loadExtractedTables" in js_text
     assert "fact_id" in js_text
 
+
+def test_export_document_graph_prioritizes_semantic_nodes_over_chunks(tmp_path):
+    from financial_rag.graph import KnowledgeGraph
+    from financial_rag.models import Chunk, Document, FinancialFact
+
+    graph = KnowledgeGraph(tmp_path / "graph.json")
+    doc = Document(
+        id="doc-graph-prio",
+        source=str(tmp_path / "prio.pdf"),
+        name="prio.pdf",
+        ticker="NHH",
+        year=2026,
+        pages=[],
+        scope="consolidated",
+    )
+
+    chunks = [
+        Chunk(
+            id=f"c-{i:03d}",
+            document_id=doc.id,
+            source=doc.source,
+            page=i // 4 + 1,
+            text=f"Đoạn văn số {i}",
+            note_ref="V.10" if i == 150 else ("V.12" if i == 180 else None),
+        )
+        for i in range(220)
+    ]
+    facts = [
+        FinancialFact(
+            id=f"f-{i:02d}",
+            document_id=doc.id,
+            chunk_id=f"c-{10 + i:03d}",
+            source=doc.source,
+            page=3,
+            metric=f"Chỉ tiêu {i % 10}",
+            metric_code=str(100 + i),
+            statement="balance",
+            value=float(1000 + i),
+            raw_value=str(1000 + i),
+            unit="VND",
+            period=2026,
+            period_label="2026-06-30",
+            period_kind="instant",
+            scope="consolidated",
+            confidence=0.95,
+            quality="verified" if i < 15 else "unverified",
+            note_ref="V.10" if i == 0 else None,
+        )
+        for i in range(25)
+    ]
+    graph.add_document(doc, chunks, facts)
+
+    res = graph.export_document(doc.id, limit=180)
+    assert res is not None
+    assert res["truncated"] is True
+    assert len(res["nodes"]) == 180
+
+    node_ids = {n["id"] for n in res["nodes"]}
+    kinds = {n["kind"] for n in res["nodes"]}
+    assert kinds == {"Report", "Company", "Period", "Metric", "Fact", "Chunk"}
+    assert doc.id in node_ids
+    assert "company:NHH" in node_ids
+    assert "period:2026" in node_ids
+    assert sum(1 for n in res["nodes"] if n["kind"] == "Metric") == 10
+    assert sum(1 for n in res["nodes"] if n["kind"] == "Fact") == 25
+    # EXPLAINED_BY note chunk and SUPPORTED_BY source chunks must come ahead of unlinked chunks.
+    assert "c-150" in node_ids
+    assert "c-010" in node_ids
+
+    # Case 2: Facts alone exceed limit -> neither Facts nor linked Chunks starve the graph.
+    graph2 = KnowledgeGraph(tmp_path / "graph2.json")
+    doc2 = Document(
+        id="doc-graph-many-facts",
+        source=str(tmp_path / "many.pdf"),
+        name="many.pdf",
+        ticker="TNT",
+        year=2026,
+        pages=[],
+        scope="consolidated",
+    )
+    chunks2 = [
+        Chunk(
+            id=f"mc-{i:03d}",
+            document_id=doc2.id,
+            source=doc2.source,
+            page=i // 2 + 1,
+            text=f"Chunk {i}",
+            note_ref="IV.1" if i == 90 else None,
+        )
+        for i in range(100)
+    ]
+    facts2 = [
+        FinancialFact(
+            id=f"mf-{i:03d}",
+            document_id=doc2.id,
+            chunk_id=f"mc-{i % 100:03d}",
+            source=doc2.source,
+            page=i % 10 + 1,
+            metric=f"Metric {i % 5}",
+            metric_code=str(200 + i),
+            statement="income",
+            value=float(i),
+            raw_value=str(i),
+            unit="VND",
+            period=2026,
+            period_label="2026-Q2",
+            period_kind="quarter",
+            scope="consolidated",
+            confidence=0.9,
+            quality="verified",
+            note_ref="IV.1" if i == 0 else None,
+        )
+        for i in range(200)
+    ]
+    graph2.add_document(doc2, chunks2, facts2)
+
+    res2 = graph2.export_document(doc2.id, limit=100)
+    assert res2 is not None
+    assert res2["truncated"] is True
+    assert len(res2["nodes"]) == 100
+    kinds2 = [n["kind"] for n in res2["nodes"]]
+    assert "Report" in kinds2
+    assert "Company" in kinds2
+    assert "Period" in kinds2
+    assert kinds2.count("Metric") == 5
+    assert kinds2.count("Fact") > 0
+    assert kinds2.count("Chunk") >= 10
+    node_ids2 = {n["id"] for n in res2["nodes"]}
+    assert "mc-090" in node_ids2
+
+

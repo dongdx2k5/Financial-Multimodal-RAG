@@ -217,11 +217,17 @@
       <!-- TAB 4: Knowledge Graph -->
       <section id="tab-graph" class="tab-panel">
         <div class="card">
-          <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+          <div class="row" style="justify-content:space-between; margin-bottom:8px; flex-wrap:wrap; gap:8px;">
             <h2 style="margin:0">Knowledge Graph theo báo cáo</h2>
-            <button id="loadGraphBtn" class="secondary sm" type="button">Tải đồ thị</button>
+            <div class="graph-toolbar">
+              <button id="graphZoomOutBtn" class="secondary sm" type="button" title="Thu nhỏ">-</button>
+              <button id="graphZoomInBtn" class="secondary sm" type="button" title="Phóng to">+</button>
+              <button id="graphResetBtn" class="secondary sm" type="button" title="Căn vừa khung">Vừa khung</button>
+              <button id="loadGraphBtn" class="secondary sm" type="button">Tải đồ thị</button>
+            </div>
           </div>
           <p id="graphInfo" style="font-size:12px; color:var(--muted); margin:0 0 8px;">Chọn báo cáo và nhấn Tải đồ thị để khám phá nút và liên kết.</p>
+          <div id="graphFilters" class="graph-filters"></div>
           <div class="graph-box">
             <canvas id="graphCanvas"></canvas>
           </div>

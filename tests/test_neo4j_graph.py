@@ -523,6 +523,12 @@ def test_neo4j_graph_interface_roundtrip_and_parity(tmp_path):
     assert exported_doc["truncated"] is False
     assert all("source" not in node for node in exported_doc["nodes"])
     assert len(exported_doc["edges"]) == len(nx_graph.export_document(doc.id, limit=250)["edges"])
+    truncated_neo = neo.export_document(doc.id, limit=4)
+    truncated_nx = nx_graph.export_document(doc.id, limit=4)
+    assert truncated_neo is not None and truncated_nx is not None
+    assert [n["id"] for n in truncated_neo["nodes"]] == [n["id"] for n in truncated_nx["nodes"]]
+    assert truncated_neo["truncated"] is True
+    assert truncated_neo["nodes"][0]["kind"] == "Report"
 
     full_export = neo.export(limit=100)
     assert len(full_export.nodes) == 7
